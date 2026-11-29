@@ -1,0 +1,23 @@
+# Środowisko wirtualne Pythona (nie wrzucamy na GitHuba)
+env/
+venv/
+.venv/
+
+# Pliki tymczasowe i cache Pythona
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Foldery robocze z wejściowymi nagraniami i wygenerowanymi wynikami
+# (usuń te dwie linie, jeśli chcesz wysyłać ich zawartość na GitHuba)
+nagrania/
+wyniki/
+
+# Zmienne środowiskowe i sekrety
+.env
+
+# Pliki systemowe i edytora
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
