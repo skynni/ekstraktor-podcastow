@@ -4,6 +4,8 @@ import sys
 import json
 import math
 import shutil
+import zipfile
+import tempfile
 import subprocess
 import threading
 from datetime import datetime
@@ -46,8 +48,15 @@ DOMYSLNY_SIDE = True
 DOMYSLNE_SCALANIE_PRZERW = True
 DOMYSLNY_SUFIKS_BRAK_BEDA = "_MOWA"
 ROZSZERZENIA_AUDIO = (".mp3", ".wav", ".flac", ".ogg", ".m4a")
+ROZSZERZENIA_WEJSCIOWE = ROZSZERZENIA_AUDIO + (".zip",)
 FILTRY_PLIKOW_AUDIO = [
     ("Pliki audio", " ".join(f"*{ext}" for ext in ROZSZERZENIA_AUDIO)),
+    ("Wszystkie pliki", "*.*"),
+]
+FILTRY_PLIKOW_WEJSCIOWYCH = [
+    ("Pliki audio i archiwa ZIP", " ".join(f"*{ext}" for ext in ROZSZERZENIA_WEJSCIOWE)),
+    ("Pliki audio", " ".join(f"*{ext}" for ext in ROZSZERZENIA_AUDIO)),
+    ("Archiwa ZIP", "*.zip"),
     ("Wszystkie pliki", "*.*"),
 ]
 ZNAKI_NIEDOZWOLONE_PLIKU = re.compile(r'[\\/:*?"<>|]')
@@ -364,6 +373,96 @@ def unikalna_sciezka_wyjsciowa(folder_wy, data_pliku, sufiks, zajete_sciezki):
         if os.path.abspath(kandydat) not in zajete_sciezki:
             return kandydat
         licznik += 1
+
+
+def _czy_wpis_audio_w_zip(info):
+    if info.is_dir():
+        return False
+    czesci = info.filename.replace("\\", "/").split("/")
+    if any(c == "__MACOSX" for c in czesci):
+        return False
+    nazwa = czesci[-1]
+    if not nazwa or nazwa.startswith("._"):
+        return False
+    return nazwa.lower().endswith(ROZSZERZENIA_AUDIO)
+
+
+def policz_pliki_audio_w_zrodle(sciezki):
+    suma = 0
+    for sciezka in sciezki:
+        if sciezka.lower().endswith(".zip"):
+            try:
+                with zipfile.ZipFile(sciezka, "r") as zf:
+                    ile = sum(1 for info in zf.infolist() if _czy_wpis_audio_w_zip(info))
+                suma += max(ile, 1)
+            except Exception:
+                suma += 1
+        else:
+            suma += 1
+    return suma
+
+
+def wypakuj_pliki_z_zip(sciezka_zip, katalog_docelowy):
+    os.makedirs(katalog_docelowy, exist_ok=True)
+    try:
+        with zipfile.ZipFile(sciezka_zip, "r") as zf:
+            wpisy = sorted(
+                (info for info in zf.infolist() if _czy_wpis_audio_w_zip(info)),
+                key=lambda info: info.filename.replace("\\", "/"),
+            )
+            if not wpisy:
+                raise ValueError(
+                    f"Archiwum '{os.path.basename(sciezka_zip)}' nie zawiera obsługiwanych plików audio."
+                )
+
+            wypakowane = []
+            uzyte_nazwy = set()
+            czas_zapasowy = os.path.getmtime(sciezka_zip)
+
+            for idx, info in enumerate(wpisy):
+                nazwa_pliku = os.path.basename(info.filename.replace("\\", "/"))
+                bezpieczna_nazwa = ZNAKI_NIEDOZWOLONE_PLIKU.sub("_", nazwa_pliku)
+                if bezpieczna_nazwa.lower() in uzyte_nazwy:
+                    bezpieczna_nazwa = f"{idx:04d}_{bezpieczna_nazwa}"
+                uzyte_nazwy.add(bezpieczna_nazwa.lower())
+
+                sciezka_cel = os.path.join(katalog_docelowy, bezpieczna_nazwa)
+                with zf.open(info, "r") as zrodlo, open(sciezka_cel, "wb") as wyjscie:
+                    shutil.copyfileobj(zrodlo, wyjscie)
+
+                try:
+                    czas_pliku = datetime(*info.date_time).timestamp()
+                except (ValueError, OSError):
+                    czas_pliku = czas_zapasowy
+                try:
+                    os.utime(sciezka_cel, (czas_pliku, czas_pliku))
+                except OSError:
+                    pass
+
+                wypakowane.append((sciezka_cel, info.filename))
+            return wypakowane
+    except zipfile.BadZipFile as e:
+        raise ValueError(
+            f"Plik '{os.path.basename(sciezka_zip)}' nie jest poprawnym archiwum ZIP."
+        ) from e
+
+
+def przygotuj_pliki_do_analizy(sciezki_wejsciowe, katalog_tymczasowy, loguj_fn=None):
+    posortowane = sorted(sciezki_wejsciowe, key=lambda p: os.path.basename(p))
+    wynik = []
+    nr_zip = 0
+
+    for sciezka in posortowane:
+        if sciezka.lower().endswith(".zip"):
+            if loguj_fn is not None:
+                loguj_fn(f"  Rozpakowywanie archiwum: {os.path.basename(sciezka)}...")
+            podkatalog = os.path.join(katalog_tymczasowy, f"arch_{nr_zip:03d}")
+            nr_zip += 1
+            wynik.extend(wypakuj_pliki_z_zip(sciezka, podkatalog))
+        else:
+            wynik.append((sciezka, os.path.basename(sciezka)))
+
+    return wynik
 
 
 class PoleZPlaceholderem(tk.Entry):
@@ -1276,9 +1375,9 @@ class AplikacjaAudio:
     def wybierz_pliki_standard(self):
         poczatkowy = self._katalog_poczatkowy([self.folder_wejsciowy.get(), self.ostatni_katalog_kolejki])
         pliki = filedialog.askopenfilenames(
-            title="Wybierz pliki audio do analizy",
+            title="Wybierz pliki audio lub archiwa ZIP do analizy",
             initialdir=poczatkowy,
-            filetypes=FILTRY_PLIKOW_AUDIO,
+            filetypes=FILTRY_PLIKOW_WEJSCIOWYCH,
         )
         if not pliki:
             return
@@ -1315,9 +1414,9 @@ class AplikacjaAudio:
     def wybierz_pliki_kolejki(self):
         poczatkowy = self._katalog_poczatkowy([self.ostatni_katalog_kolejki])
         pliki = filedialog.askopenfilenames(
-            title="Wybierz pliki audio dla pozycji w kolejce",
+            title="Wybierz pliki audio lub archiwa ZIP dla pozycji w kolejce",
             initialdir=poczatkowy,
-            filetypes=FILTRY_PLIKOW_AUDIO,
+            filetypes=FILTRY_PLIKOW_WEJSCIOWYCH,
         )
         if not pliki:
             return
@@ -1942,15 +2041,20 @@ class AplikacjaAudio:
         scalaj_przerwy=True,
         po_pliku=None,
     ):
-        pliki_posortowane = sorted(pliki_audio, key=lambda p: os.path.basename(p))
-        czas_modyfikacji = os.path.getmtime(pliki_posortowane[0])
+        if pliki_audio and isinstance(pliki_audio[0], tuple):
+            elementy = list(pliki_audio)
+        else:
+            posortowane = sorted(pliki_audio, key=lambda p: os.path.basename(p))
+            elementy = [(p, os.path.basename(p)) for p in posortowane]
+
+        czas_modyfikacji = os.path.getmtime(elementy[0][0])
         data_pliku = datetime.fromtimestamp(czas_modyfikacji).strftime("%Y.%m.%d")
         polaczona_mowa = AudioSegment.empty()
         tryb_bez_beda = wzorzec_beda is None
         dlugosc_beda_sek = 0.0 if tryb_bez_beda else wzorzec_beda["dlugosc_sek"]
 
-        for sciezka_pliku in pliki_posortowane:
-            self.loguj(f"  Plik: {os.path.basename(sciezka_pliku)}")
+        for sciezka_pliku, nazwa_wyswietlana in elementy:
+            self.loguj(f"  Plik: {nazwa_wyswietlana}")
             segmentation = self.seg(sciezka_pliku)
             audio = AudioSegment.from_file(sciezka_pliku)
 
@@ -1994,26 +2098,26 @@ class AplikacjaAudio:
             os.makedirs(folder_wy, exist_ok=True)
 
             if wybrane_pliki is not None:
-                pliki_audio = sorted(wybrane_pliki, key=lambda p: os.path.basename(p))
-                opis_zrodla = f"wybranych plików ({odmien_pliki(len(pliki_audio))})"
+                pliki_wejsciowe = sorted(wybrane_pliki, key=lambda p: os.path.basename(p))
+                opis_zrodla = f"wybranych plików ({odmien_pliki(len(pliki_wejsciowe))})"
             else:
                 sciezka_bedu_abs = os.path.abspath(sciezka_bedu) if sciezka_bedu else None
-                pliki_audio = [
+                pliki_wejsciowe = [
                     os.path.join(folder_we, f)
                     for f in sorted(os.listdir(folder_we))
                     if os.path.isfile(os.path.join(folder_we, f))
-                    and f.lower().endswith(ROZSZERZENIA_AUDIO)
+                    and f.lower().endswith(ROZSZERZENIA_WEJSCIOWE)
                     and os.path.abspath(os.path.join(folder_we, f)) != sciezka_bedu_abs
                 ]
                 opis_zrodla = (
                     f"folderu: {os.path.basename(folder_we) or folder_we} "
-                    f"({odmien_pliki(len(pliki_audio))})"
+                    f"({odmien_pliki(len(pliki_wejsciowe))})"
                 )
 
-            if not pliki_audio:
-                self.loguj("Nie znaleziono żadnych plików audio do przetworzenia.")
+            if not pliki_wejsciowe:
+                self.loguj("Nie znaleziono żadnych plików audio ani archiwów ZIP do przetworzenia.")
                 self.zakoncz_prace(
-                    blad_komunikat="Brak plików audio do przetworzenia w wybranym folderze."
+                    blad_komunikat="Brak plików audio lub archiwów ZIP do przetworzenia w wybranym folderze."
                 )
                 return
 
@@ -2027,7 +2131,6 @@ class AplikacjaAudio:
                 y_podklad = wyciagnij_sygnal(sciezka_bedu, sr=SR, side=uzyj_side)
                 wzorzec_beda = przygotuj_wzorzec_beda(y_podklad, sr=SR)
 
-            self.ustaw_postep(0, len(pliki_audio))
             odstep = AudioSegment.silent(duration=ODSTEP_CISZY_MS)
             zapisane_pliki = []
             postep = {"wartosc": 0}
@@ -2037,15 +2140,20 @@ class AplikacjaAudio:
                 self.ustaw_postep(postep["wartosc"])
 
             self.loguj(f"\nPrzetwarzanie {opis_zrodla}...")
-            polaczona_mowa, data_pliku = self._przetworz_zestaw_plikow(
-                pliki_audio,
-                wzorzec_beda,
-                prog,
-                uzyj_side,
-                odstep,
-                scalaj_przerwy=scalaj_przerwy,
-                po_pliku=aktualizuj_postep,
-            )
+            with tempfile.TemporaryDirectory(prefix="ekstraktor_zip_") as katalog_tymczasowy:
+                pliki_do_przetworzenia = przygotuj_pliki_do_analizy(
+                    pliki_wejsciowe, katalog_tymczasowy, loguj_fn=self.loguj
+                )
+                self.ustaw_postep(0, len(pliki_do_przetworzenia))
+                polaczona_mowa, data_pliku = self._przetworz_zestaw_plikow(
+                    pliki_do_przetworzenia,
+                    wzorzec_beda,
+                    prog,
+                    uzyj_side,
+                    odstep,
+                    scalaj_przerwy=scalaj_przerwy,
+                    po_pliku=aktualizuj_postep,
+                )
 
             if len(polaczona_mowa) > 0:
                 nazwa_wyjsciowa = f"{data_pliku}{sufiks}.mp3"
@@ -2074,7 +2182,8 @@ class AplikacjaAudio:
             os.makedirs(folder_wy, exist_ok=True)
             self._zapewnij_segmenter()
 
-            lacznie_plikow = sum(len(poz["pliki"]) for poz in pozycje)
+            liczby_plikow = [policz_pliki_audio_w_zrodle(poz["pliki"]) for poz in pozycje]
+            lacznie_plikow = sum(liczby_plikow)
             self.ustaw_postep(0, max(lacznie_plikow, 1))
 
             odstep = AudioSegment.silent(duration=ODSTEP_CISZY_MS)
@@ -2099,7 +2208,7 @@ class AplikacjaAudio:
                 self.ustaw_status_pozycji_kolejki(idx, "Przetwarzanie...")
                 self.loguj(
                     f"\n[{numer}/{len(pozycje)}] Bed: {poz['etykieta_beda']} | "
-                    f"Sufiks: {sufiks or '(brak)'} | Pliki: {len(pliki)}"
+                    f"Sufiks: {sufiks or '(brak)'} | Źródła: {len(pliki)}"
                 )
 
                 try:
@@ -2116,15 +2225,19 @@ class AplikacjaAudio:
                             cache_bedow[klucz_bedu] = przygotuj_wzorzec_beda(y_podklad, sr=SR)
                         wzorzec_beda = cache_bedow[klucz_bedu]
 
-                    polaczona_mowa, data_pliku = self._przetworz_zestaw_plikow(
-                        pliki,
-                        wzorzec_beda,
-                        prog,
-                        uzyj_side,
-                        odstep,
-                        scalaj_przerwy=scalaj_przerwy,
-                        po_pliku=aktualizuj_postep,
-                    )
+                    with tempfile.TemporaryDirectory(prefix="ekstraktor_zip_") as katalog_tymczasowy:
+                        pliki_do_przetworzenia = przygotuj_pliki_do_analizy(
+                            pliki, katalog_tymczasowy, loguj_fn=self.loguj
+                        )
+                        polaczona_mowa, data_pliku = self._przetworz_zestaw_plikow(
+                            pliki_do_przetworzenia,
+                            wzorzec_beda,
+                            prog,
+                            uzyj_side,
+                            odstep,
+                            scalaj_przerwy=scalaj_przerwy,
+                            po_pliku=aktualizuj_postep,
+                        )
 
                     if len(polaczona_mowa) > 0:
                         sciezka_wyjsciowa = unikalna_sciezka_wyjsciowa(
@@ -2143,7 +2256,7 @@ class AplikacjaAudio:
                     liczba_bledow += 1
                     self.ustaw_status_pozycji_kolejki(idx, "Błąd")
                     self.loguj(f"  BŁĄD w pozycji #{numer}: {blad_poz}")
-                    postep["wartosc"] = sum(len(p["pliki"]) for p in pozycje[:numer])
+                    postep["wartosc"] = sum(liczby_plikow[:numer])
                     self.ustaw_postep(postep["wartosc"])
 
             self.loguj("\n=== Zakończono przetwarzanie kolejki ===")
