@@ -1,0 +1,86 @@
+name: Budowanie wersji Portable (Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-portable:
+    runs-on: windows-latest
+
+    steps:
+      - name: Pobranie repozytorium
+        uses: actions/checkout@v4
+
+      - name: Konfiguracja Pythona 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Instalacja zależności i PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Pobranie FFmpeg (bezpośrednie binaria bez shimów)
+        shell: pwsh
+        run: |
+          $ffmpegZip = "$env:RUNNER_TEMP\ffmpeg-essentials.zip"
+          $ffmpegDir = "$env:RUNNER_TEMP\ffmpeg"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $ffmpegZip
+          Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegDir -Force
+          $binDir = (Get-ChildItem -Path $ffmpegDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1).DirectoryName
+          if (-not $binDir) {
+            throw "Nie znaleziono ffmpeg.exe po rozpakowaniu archiwum."
+          }
+          echo $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "Dodano do PATH: $binDir"
+
+      - name: Pobranie wag modelu inaSpeechSegmenter (do trybu offline)
+        shell: pwsh
+        run: |
+          python -c "from inaSpeechSegmenter import Segmenter; Segmenter(detect_gender=False)"
+
+      - name: Zbudowanie paczki portable
+        shell: pwsh
+        run: |
+          python build_portable.py
+
+      - name: Wygenerowanie sumy kontrolnej SHA-256
+        shell: pwsh
+        run: |
+          $zipPath = "release\Ekstraktor_podcastow_portable_win64.zip"
+          if (-not (Test-Path $zipPath)) {
+            throw "Nie znaleziono paczki release: $zipPath"
+          }
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  Ekstraktor_podcastow_portable_win64.zip" | Out-File -FilePath "release\SHA256SUMS.txt" -Encoding ascii
+          Get-Content "release\SHA256SUMS.txt"
+
+      - name: Zapisanie artefaktu (dla ręcznego uruchomienia)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ekstraktor_podcastow_portable_win64
+          path: |
+            release/Ekstraktor_podcastow_portable_win64.zip
+            release/SHA256SUMS.txt
+          retention-days: 7
+
+      - name: Utworzenie szkicu wydania (GitHub Release)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            release/Ekstraktor_podcastow_portable_win64.zip
+            release/SHA256SUMS.txt
