@@ -16,6 +16,14 @@ wyniki/
 # Lokalna konfiguracja własnych bedów (zawiera lokalne ścieżki do plików)
 bedy_uzytkownika.json
 
+# Artefakty budowania i gotowe paczki portable (do publikacji w GitHub Releases)
+build/
+dist/
+release/
+*.spec
+*.exe
+*_portable*.zip
+
 # Zmienne środowiskowe i sekrety
 .env
 

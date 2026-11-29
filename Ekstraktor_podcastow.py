@@ -8,9 +8,26 @@ import zipfile
 import tempfile
 import subprocess
 import threading
+import multiprocessing
 from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
+
+# Zabezpieczenie strumieni przed brakiem konsoli w trybie portable (--windowed)
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+if getattr(sys, "frozen", False):
+    KATALOG_SKRYPTU = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    KATALOG_SKRYPTU = os.path.dirname(os.path.abspath(__file__))
+
+# Jeśli w paczce portable dostarczono lokalny katalog modeli Keras, użyj go przed importem TF/Keras
+_KATALOG_MODELI_PORTABLE = os.path.join(KATALOG_SKRYPTU, "models")
+if os.path.isdir(os.path.join(_KATALOG_MODELI_PORTABLE, "inaSpeechSegmenter")):
+    os.environ.setdefault("KERAS_HOME", _KATALOG_MODELI_PORTABLE)
 
 import numpy as np
 import librosa
@@ -60,10 +77,30 @@ FILTRY_PLIKOW_WEJSCIOWYCH = [
     ("Wszystkie pliki", "*.*"),
 ]
 ZNAKI_NIEDOZWOLONE_PLIKU = re.compile(r'[\\/:*?"<>|]')
-KATALOG_SKRYPTU = os.path.dirname(os.path.abspath(__file__))
 DOMYSLNY_FOLDER_WEJSCIOWY = os.path.join(KATALOG_SKRYPTU, "nagrania")
 DOMYSLNY_FOLDER_WYJSCIOWY = os.path.join(KATALOG_SKRYPTU, "wyniki")
 PLIK_KONFIGURACJI = os.path.join(KATALOG_SKRYPTU, "bedy_uzytkownika.json")
+
+
+def _skonfiguruj_srodowisko_portable():
+    katalogi_bin = [os.path.join(KATALOG_SKRYPTU, "bin")]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        katalogi_bin.append(os.path.join(meipass, "bin"))
+        katalogi_bin.append(meipass)
+
+    for katalog in katalogi_bin:
+        ffmpeg_exe = os.path.join(katalog, "ffmpeg.exe")
+        if os.path.isfile(ffmpeg_exe):
+            os.environ["PATH"] = katalog + os.pathsep + os.environ.get("PATH", "")
+            AudioSegment.converter = ffmpeg_exe
+            ffprobe_exe = os.path.join(katalog, "ffprobe.exe")
+            if os.path.isfile(ffprobe_exe):
+                AudioSegment.ffprobe = ffprobe_exe
+            break
+
+
+_skonfiguruj_srodowisko_portable()
 
 
 # --- Pomocnicze funkcje DSP i plików ---
@@ -2279,6 +2316,7 @@ class AplikacjaAudio:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     root = tk.Tk()
     app = AplikacjaAudio(root)
     root.mainloop()
