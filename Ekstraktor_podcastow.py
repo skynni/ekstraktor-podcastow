@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import json
 import math
@@ -11,14 +12,16 @@ from tkinter import ttk, filedialog, messagebox, scrolledtext
 
 import numpy as np
 import librosa
+from scipy.fft import next_fast_len
 from scipy.signal import resample_poly
 from inaSpeechSegmenter import Segmenter
 from pydub import AudioSegment
 
 # Domyślne bedy: nazwa -> {"plik": nazwa_lub_sciezka, "sufiks": sufiks, "domyslne": True}
+DOMYSLNY_BED = "Pasmo popołudniowe"
 DOMYSLNE_BEDY = {
     "Pasmo poranne": {"plik": "BED Poranek.mp3", "sufiks": "_POR", "domyslne": True},
-    "Pasmo popołudniowe": {"plik": "BED Livingroom.mp3", "sufiks": "_POP", "domyslne": True},
+    DOMYSLNY_BED: {"plik": "BED Livingroom.mp3", "sufiks": "_POP", "domyslne": True},
 }
 
 SR = 22050
@@ -26,6 +29,7 @@ HOP_LENGTH = 512
 CQT_N_BINS = 60
 CQT_BINS_PER_OCTAVE = 12
 CQT_FMIN = librosa.note_to_hz("C2")
+MIN_RAMEK_BEDA = 5
 MIN_DLUGOSC_SEK = 0.6
 MIN_DLUGOSC_BEZ_BEDA_SEK = 1.5
 MIN_OKNO_ANALIZY_SEK = 2.0
@@ -36,15 +40,35 @@ MAX_LUKA_SCALANIA_BEZ_BEDA_SEK = 3.0
 TOLERANCJA_SYNCHRO_BEDA_SEK = 0.6
 MARGINES_KRAWEDZI_SEK = 0.15
 FADE_KRAWEDZI_MS = 25
+ODSTEP_CISZY_MS = 300
 DOMYSLNY_PROG = 0.35
 DOMYSLNY_SIDE = True
 DOMYSLNE_SCALANIE_PRZERW = True
 DOMYSLNY_SUFIKS_BRAK_BEDA = "_MOWA"
 ROZSZERZENIA_AUDIO = (".mp3", ".wav", ".flac", ".ogg", ".m4a")
+FILTRY_PLIKOW_AUDIO = [
+    ("Pliki audio", " ".join(f"*{ext}" for ext in ROZSZERZENIA_AUDIO)),
+    ("Wszystkie pliki", "*.*"),
+]
+ZNAKI_NIEDOZWOLONE_PLIKU = re.compile(r'[\\/:*?"<>|]')
 KATALOG_SKRYPTU = os.path.dirname(os.path.abspath(__file__))
 DOMYSLNY_FOLDER_WEJSCIOWY = os.path.join(KATALOG_SKRYPTU, "nagrania")
 DOMYSLNY_FOLDER_WYJSCIOWY = os.path.join(KATALOG_SKRYPTU, "wyniki")
 PLIK_KONFIGURACJI = os.path.join(KATALOG_SKRYPTU, "bedy_uzytkownika.json")
+
+
+# --- Pomocnicze funkcje DSP i plików ---
+
+
+def waliduj_sufiks(sufiks):
+    if not sufiks:
+        return True, None
+    if ".." in sufiks or ZNAKI_NIEDOZWOLONE_PLIKU.search(sufiks):
+        return (
+            False,
+            "Sufiks zawiera niedozwolone znaki nazwy pliku (\\ / : * ? \" < > | lub ..).",
+        )
+    return True, None
 
 
 def wyciagnij_sygnal(sciezka, sr=SR, side=True):
@@ -56,48 +80,39 @@ def wyciagnij_sygnal(sciezka, sr=SR, side=True):
     return y.astype(np.float32)
 
 
-def sygnal_z_audiosegment(audio, sr=SR, side=True):
+def _dekoduj_pcm_16bit(audio):
     audio_16 = audio if audio.sample_width == 2 else audio.set_sample_width(2)
     probki = np.frombuffer(audio_16.raw_data, dtype=np.int16).astype(np.float32) / 32768.0
     if audio_16.channels >= 2:
         probki = probki.reshape(-1, audio_16.channels)
-        if side:
-            sygnal = probki[:, 0] - probki[:, 1]
-        else:
-            sygnal = np.mean(probki, axis=1)
+    return probki, audio_16.channels, audio_16.frame_rate
+
+
+def _resampluj_sygnal(sygnal, sr_zrodlo, sr_cel):
+    if sr_zrodlo == sr_cel or len(sygnal) == 0:
+        return sygnal.astype(np.float32, copy=False)
+    dzielnik = math.gcd(sr_zrodlo, sr_cel)
+    return resample_poly(sygnal, sr_cel // dzielnik, sr_zrodlo // dzielnik).astype(np.float32)
+
+
+def sygnal_z_audiosegment(audio, sr=SR, side=True):
+    probki, kanaly, sr_zrodlo = _dekoduj_pcm_16bit(audio)
+    if kanaly >= 2:
+        sygnal = (probki[:, 0] - probki[:, 1]) if side else np.mean(probki, axis=1)
     else:
         sygnal = probki
-
-    if audio_16.frame_rate != sr and len(sygnal) > 0:
-        dzielnik = math.gcd(audio_16.frame_rate, sr)
-        sygnal = resample_poly(
-            sygnal, sr // dzielnik, audio_16.frame_rate // dzielnik
-        ).astype(np.float32)
-    return sygnal
+    return _resampluj_sygnal(sygnal, sr_zrodlo, sr)
 
 
 def sygnaly_mid_side_z_audiosegment(audio, sr=SR):
-    audio_16 = audio if audio.sample_width == 2 else audio.set_sample_width(2)
-    probki = np.frombuffer(audio_16.raw_data, dtype=np.int16).astype(np.float32) / 32768.0
-    if audio_16.channels >= 2:
-        probki = probki.reshape(-1, audio_16.channels)
-        mid = 0.5 * (probki[:, 0] + probki[:, 1])
-        side = 0.5 * (probki[:, 0] - probki[:, 1])
-        czy_stereo = True
-    else:
-        mid = probki
-        side = None
-        czy_stereo = False
+    probki, kanaly, sr_zrodlo = _dekoduj_pcm_16bit(audio)
+    if kanaly >= 2:
+        mid = _resampluj_sygnal(0.5 * (probki[:, 0] + probki[:, 1]), sr_zrodlo, sr)
+        side = _resampluj_sygnal(0.5 * (probki[:, 0] - probki[:, 1]), sr_zrodlo, sr)
+        return mid, side, True
 
-    if audio_16.frame_rate != sr and len(mid) > 0:
-        dzielnik = math.gcd(audio_16.frame_rate, sr)
-        up = sr // dzielnik
-        down = audio_16.frame_rate // dzielnik
-        mid = resample_poly(mid, up, down).astype(np.float32)
-        if side is not None:
-            side = resample_poly(side, up, down).astype(np.float32)
-
-    return mid, side, czy_stereo
+    mid = _resampluj_sygnal(probki, sr_zrodlo, sr)
+    return mid, None, False
 
 
 def _normalizuj_ramki(macierz):
@@ -121,24 +136,29 @@ def oblicz_cechy_audio(y, sr=SR):
     log_cqt = np.log1p(10.0 * cqt)
     cechy_statyczne = _normalizuj_ramki(log_cqt)
 
-    szerokosc_delta = min(5, log_cqt.shape[1] if log_cqt.shape[1] % 2 == 1 else log_cqt.shape[1] - 1)
-    if szerokosc_delta >= 3:
-        delta = librosa.feature.delta(log_cqt, width=szerokosc_delta)
-        cechy_dynamiczne = _normalizuj_ramki(delta)
-        return np.vstack([cechy_statyczne, cechy_dynamiczne]).astype(np.float32) / np.float32(
-            np.sqrt(2.0)
-        )
-    return cechy_statyczne.astype(np.float32)
+    liczba_ramek = log_cqt.shape[1]
+    szerokosc_delta = min(5, liczba_ramek if liczba_ramek % 2 == 1 else liczba_ramek - 1)
+    if szerokosc_delta < 3:
+        return cechy_statyczne.astype(np.float32)
+
+    delta = librosa.feature.delta(log_cqt, width=szerokosc_delta)
+    cechy_dynamiczne = _normalizuj_ramki(delta)
+    polaczone = np.vstack([cechy_statyczne, cechy_dynamiczne]).astype(np.float32)
+    return polaczone / np.float32(np.sqrt(2.0))
 
 
 def przygotuj_wzorzec_beda(y_podklad, sr=SR):
+    if len(y_podklad) < int(MIN_DLUGOSC_SEK * sr):
+        raise ValueError("Plik beda jest zbyt krótki lub pusty.")
+
     cechy_beda = oblicz_cechy_audio(y_podklad, sr=sr)
     n_bed = cechy_beda.shape[1]
+    if n_bed < MIN_RAMEK_BEDA:
+        raise ValueError("Plik beda nie zawiera wystarczającej ilości danych audio.")
+
     # Podwojenie beda umożliwia wykrywanie wejść przechodzących przez punkt zapętlenia
     bed_podwojony = np.concatenate([cechy_beda, cechy_beda], axis=1)
-    n_fft = 1 << (bed_podwojony.shape[1] - 1).bit_length()
-    if n_fft < bed_podwojony.shape[1]:
-        n_fft *= 2
+    n_fft = next_fast_len(bed_podwojony.shape[1])
     fft_bed = np.fft.rfft(bed_podwojony, n=n_fft, axis=1)
     return {
         "n_bed": n_bed,
@@ -155,7 +175,6 @@ def _korelacja_okna_fft(cechy_frag, wzorzec_beda):
     n_frag = cechy_frag.shape[1]
 
     fft_frag = np.fft.rfft(cechy_frag, n=n_fft, axis=1)
-    # Wektoryzowana korelacja krzyżowa wszystkich pasm naraz w dziedzinie częstotliwości
     korelacja = (
         np.fft.irfft(np.sum(fft_bed * np.conj(fft_frag), axis=0), n=n_fft)[:n_bed] / n_frag
     )
@@ -170,7 +189,7 @@ def czy_gra_podklad(y_fragment, wzorzec_beda, sr=SR, prog=DOMYSLNY_PROG):
     cechy_frag = oblicz_cechy_audio(y_fragment, sr=sr)
     n_frag = cechy_frag.shape[1]
     n_bed = wzorzec_beda["n_bed"]
-    if n_frag == 0 or n_bed == 0:
+    if n_frag == 0 or n_bed == 0 or cechy_frag.shape[0] != wzorzec_beda["fft_bed"].shape[0]:
         return False, 0.0, 0.0
 
     max_pojedyncze_ramki = min(n_bed, int(MAX_POJEDYNCZE_OKNO_SEK * sr / HOP_LENGTH))
@@ -289,7 +308,6 @@ def znajdz_reapera():
     if w_path:
         return w_path
 
-    kandydaci = []
     if sys.platform == "win32":
         pf = os.environ.get("ProgramFiles", r"C:\Program Files")
         pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
@@ -348,6 +366,43 @@ def unikalna_sciezka_wyjsciowa(folder_wy, data_pliku, sufiks, zajete_sciezki):
         licznik += 1
 
 
+class PoleZPlaceholderem(tk.Entry):
+    """Pole tekstowe z szarym placeholderem nietraktowanym jako rzeczywista wartość."""
+
+    def __init__(self, master, placeholder, on_focus_in=None, **kwargs):
+        super().__init__(master, fg="gray", **kwargs)
+        self._placeholder = placeholder
+        self._on_focus_in = on_focus_in
+        self._aktywny = True
+        self.insert(0, placeholder)
+        self.bind("<FocusIn>", self._przy_fokusie)
+        self.bind("<FocusOut>", self._przy_opuszczeniu)
+
+    def _przy_fokusie(self, _event):
+        if self._on_focus_in is not None:
+            self._on_focus_in()
+        if self._aktywny:
+            self.delete(0, tk.END)
+            self.configure(fg="black")
+            self._aktywny = False
+
+    def _przy_opuszczeniu(self, _event):
+        if not self.get().strip():
+            self.resetuj()
+
+    def pobierz_wartosc(self):
+        return "" if self._aktywny else self.get().strip()
+
+    def resetuj(self):
+        self.delete(0, tk.END)
+        self.insert(0, self._placeholder)
+        self.configure(fg="gray")
+        self._aktywny = True
+
+
+# --- Główna aplikacja GUI ---
+
+
 class AplikacjaAudio:
     def __init__(self, root):
         self.root = root
@@ -355,11 +410,13 @@ class AplikacjaAudio:
         self.root.geometry("800x430")
         self.root.minsize(780, 410)
         self.root.resizable(True, True)
+        self.root.protocol("WM_DELETE_WINDOW", self.zamknij_aplikacje)
 
         self.seg = None
         self.przetwarzanie_aktywne = False
         self.logi_widoczne = False
         self._interfejs_gotowy = False
+        self._blad_konfiguracji = None
 
         self.bedy = self.wczytaj_bedy()
         self.kolejka = []
@@ -375,7 +432,7 @@ class AplikacjaAudio:
         self.standard_wybrane_pliki = []
         self.standard_pliki_opis_var = tk.StringVar()
         self.folder_wyjsciowy = tk.StringVar(value=DOMYSLNY_FOLDER_WYJSCIOWY)
-        self.wybrany_bed = tk.StringVar(value="Pasmo popołudniowe")
+        self.wybrany_bed = tk.StringVar(value=DOMYSLNY_BED)
         self.custom_bed_sciezka = tk.StringVar()
         self.custom_bed_sufiks = tk.StringVar(value="_CUSTOM")
         self.brak_beda_sufiks = tk.StringVar(value=DOMYSLNY_SUFIKS_BRAK_BEDA)
@@ -387,42 +444,70 @@ class AplikacjaAudio:
         self.kolejka_wybrane_pliki = []
         self.kolejka_pliki_opis_var = tk.StringVar()
         self.kolejka_typ_beda_var = tk.StringVar(value="zapisany")
-        self.kolejka_wybrany_bed_var = tk.StringVar(value="Pasmo popołudniowe")
+        self.kolejka_wybrany_bed_var = tk.StringVar(value=DOMYSLNY_BED)
         self.kolejka_bed_sufiks_podglad_var = tk.StringVar()
         self.kolejka_custom_bed_var = tk.StringVar()
-        self.kolejka_custom_sufiks_placeholder = "_CUSTOM"
-        self.kolejka_custom_sufiks_aktywny_placeholder = True
         self.kolejka_brak_sufiks_var = tk.StringVar(value=DOMYSLNY_SUFIKS_BRAK_BEDA)
 
         self.zbuduj_menu()
         self.zbuduj_interfejs()
 
+        if self._blad_konfiguracji:
+            self.loguj(f"OSTRZEŻENIE: Nie udało się wczytać {PLIK_KONFIGURACJI}: {self._blad_konfiguracji}")
+            self.root.after(
+                100,
+                lambda: messagebox.showwarning(
+                    "Błąd pliku konfiguracji",
+                    f"Nie udało się odczytać pliku z własnymi bedami:\n{PLIK_KONFIGURACJI}\n\n"
+                    f"Szczegóły: {self._blad_konfiguracji}\n"
+                    "Załadowano tylko bedy domyślne.",
+                    parent=self.root,
+                ),
+            )
+
     def wczytaj_bedy(self):
         bedy = {k: dict(v) for k, v in DOMYSLNE_BEDY.items()}
-        if os.path.isfile(PLIK_KONFIGURACJI):
-            try:
-                with open(PLIK_KONFIGURACJI, "r", encoding="utf-8") as f:
-                    dane = json.load(f)
-                if isinstance(dane, dict):
-                    for nazwa, info in dane.items():
-                        if isinstance(info, dict) and "plik" in info:
-                            # Obsługa nowego klucza 'sufiks' oraz starszego 'dopisek'
-                            if "sufiks" in info:
-                                sufiks = info["sufiks"]
-                            elif "dopisek" in info:
-                                sufiks = f"_{info['dopisek']}"
-                            else:
-                                sufiks = "_"
-                            bedy[nazwa] = {
-                                "plik": info["plik"],
-                                "sufiks": sufiks,
-                                "domyslne": False,
-                            }
-            except Exception:
-                pass
+        if not os.path.isfile(PLIK_KONFIGURACJI):
+            return bedy
+
+        try:
+            with open(PLIK_KONFIGURACJI, "r", encoding="utf-8") as f:
+                dane = json.load(f)
+            if not isinstance(dane, dict):
+                raise ValueError("Nieprawidłowa struktura JSON (oczekiwano słownika).")
+        except Exception as e:
+            self._blad_konfiguracji = str(e)
+            return bedy
+
+        for nazwa, info in dane.items():
+            if not isinstance(info, dict) or "plik" not in info:
+                continue
+            # Obsługa nowego klucza 'sufiks' oraz starszego 'dopisek'
+            if "sufiks" in info:
+                sufiks = info["sufiks"]
+            elif "dopisek" in info:
+                sufiks = f"_{info['dopisek']}"
+            else:
+                sufiks = ""
+            bedy[nazwa] = {
+                "plik": info["plik"],
+                "sufiks": sufiks,
+                "domyslne": False,
+            }
         return bedy
 
     def zapisz_bedy_uzytkownika(self):
+        if self._blad_konfiguracji and os.path.isfile(PLIK_KONFIGURACJI):
+            potwierdzenie = messagebox.askyesno(
+                "Uszkodzony plik konfiguracji",
+                f"Poprzedni plik konfiguracji ({os.path.basename(PLIK_KONFIGURACJI)}) był uszkodzony.\n"
+                "Czy chcesz go nadpisać nowymi ustawieniami?",
+                parent=self.root,
+            )
+            if not potwierdzenie:
+                return False
+            self._blad_konfiguracji = None
+
         do_zapisu = {
             nazwa: {"plik": info["plik"], "sufiks": info["sufiks"]}
             for nazwa, info in self.bedy.items()
@@ -430,12 +515,35 @@ class AplikacjaAudio:
         }
         with open(PLIK_KONFIGURACJI, "w", encoding="utf-8") as f:
             json.dump(do_zapisu, f, ensure_ascii=False, indent=2)
+        return True
 
     def sciezka_zapisanego_beda(self, nazwa_beda):
         info = self.bedy[nazwa_beda]
         if info.get("domyslne", False):
             return os.path.join(KATALOG_SKRYPTU, info["plik"])
         return info["plik"]
+
+    def _sprawdz_czy_wolno_edytowac(self, akcja):
+        if not self.przetwarzanie_aktywne:
+            return True
+        messagebox.showwarning(
+            "Analiza w toku",
+            f"Poczekaj na zakończenie aktualnej analizy przed {akcja}.",
+            parent=self.root,
+        )
+        return False
+
+    def zamknij_aplikacje(self):
+        if self.przetwarzanie_aktywne:
+            potwierdzenie = messagebox.askyesno(
+                "Analiza w toku",
+                "Przetwarzanie nadal trwa. Zamknięcie programu przerwie zapis plików.\n"
+                "Czy na pewno chcesz zamknąć aplikację?",
+                parent=self.root,
+            )
+            if not potwierdzenie:
+                return
+        self.root.destroy()
 
     def zbuduj_menu(self):
         pasek_menu = tk.Menu(self.root)
@@ -445,7 +553,7 @@ class AplikacjaAudio:
         menu_opcje.add_command(label="Usuń własnego beda...", command=self.otworz_okno_usuwania_beda)
         menu_opcje.add_command(label="Resetuj do ustawień fabrycznych...", command=self.resetuj_ustawienia)
         menu_opcje.add_separator()
-        menu_opcje.add_command(label="Zamknij", command=self.root.quit)
+        menu_opcje.add_command(label="Zamknij", command=self.zamknij_aplikacje)
         pasek_menu.add_cascade(label="Opcje", menu=menu_opcje)
 
         menu_info = tk.Menu(pasek_menu, tearoff=0)
@@ -544,12 +652,10 @@ class AplikacjaAudio:
         self.przy_zmianie_zakladki()
 
     def _zbuduj_zakladke_standard(self):
-        # Sekcja źródła nagrań (folder bez podfolderów lub ręczny wybór plików)
         ramka_zrodlo = ttk.LabelFrame(self.zawartosc_standard, text="Nagrania wejściowe", padding=10)
         ramka_zrodlo.pack(fill="x", pady=(0, 8))
         ramka_zrodlo.columnconfigure(1, weight=1)
 
-        # Wiersz 0: Folder z nagraniami
         ttk.Radiobutton(
             ramka_zrodlo,
             text="Folder z nagraniami:",
@@ -566,7 +672,6 @@ class AplikacjaAudio:
         )
         self.przycisk_std_folder.grid(row=0, column=2, pady=2)
 
-        # Wiersz 1: Ręczny wybór plików (bez ograniczenia ilościowego)
         ttk.Radiobutton(
             ramka_zrodlo,
             text="Wybrane pliki:",
@@ -588,7 +693,6 @@ class AplikacjaAudio:
         )
         self.przycisk_std_pliki.grid(row=1, column=2, pady=(6, 2))
 
-        # Sekcja wyboru beda
         ramka_bedy = ttk.LabelFrame(self.zawartosc_standard, text="Wybór beda", padding=10)
         ramka_bedy.pack(fill="x")
 
@@ -635,14 +739,14 @@ class AplikacjaAudio:
         entry_brak_sufiks.bind("<FocusIn>", lambda _e: self.wybrany_bed.set("Brak"))
 
     def _zbuduj_zakladke_kolejka(self):
-        # Formularz dodawania nowej pozycji do kolejki
         ramka_formularz = ttk.LabelFrame(
-            self.zawartosc_kolejka, text="Dodaj nagranie do kolejki (wybrane pliki -> 1 nagranie wyjściowe)", padding=8
+            self.zawartosc_kolejka,
+            text="Dodaj nagranie do kolejki (wybrane pliki -> 1 nagranie wyjściowe)",
+            padding=8,
         )
         ramka_formularz.pack(fill="x", pady=(0, 8))
         ramka_formularz.columnconfigure(1, weight=1)
 
-        # Wiersz 0: Wybór dowolnej liczby plików audio
         ttk.Label(ramka_formularz, text="Pliki audio:").grid(row=0, column=0, sticky="w", pady=2)
         ttk.Entry(
             ramka_formularz, textvariable=self.kolejka_pliki_opis_var, state="readonly"
@@ -658,7 +762,6 @@ class AplikacjaAudio:
         )
         self.przycisk_kol_wyczysc_pliki.grid(row=0, column=3, padx=(6, 0), pady=2)
 
-        # Wiersz 1: Wybór zapisanego beda
         ramka_bed_zapisany = ttk.Frame(ramka_formularz)
         ramka_bed_zapisany.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(6, 2))
 
@@ -684,7 +787,6 @@ class AplikacjaAudio:
             foreground="#555555",
         ).pack(side="left")
 
-        # Wiersz 2: Wybór customowego beda + sufiks
         ramka_bed_custom = ttk.Frame(ramka_formularz)
         ramka_bed_custom.grid(row=2, column=0, columnspan=4, sticky="ew", pady=2)
         ramka_bed_custom.columnconfigure(1, weight=1)
@@ -707,13 +809,14 @@ class AplikacjaAudio:
 
         ttk.Label(ramka_bed_custom, text="Sufiks:").grid(row=0, column=3, sticky="w", padx=(0, 4))
 
-        self.pole_kol_custom_sufiks = tk.Entry(ramka_bed_custom, width=14, fg="gray")
-        self.pole_kol_custom_sufiks.insert(0, self.kolejka_custom_sufiks_placeholder)
+        self.pole_kol_custom_sufiks = PoleZPlaceholderem(
+            ramka_bed_custom,
+            placeholder="_CUSTOM",
+            on_focus_in=lambda: self.kolejka_typ_beda_var.set("custom"),
+            width=14,
+        )
         self.pole_kol_custom_sufiks.grid(row=0, column=4, sticky="w")
-        self.pole_kol_custom_sufiks.bind("<FocusIn>", self._kol_sufiks_focus_in)
-        self.pole_kol_custom_sufiks.bind("<FocusOut>", self._kol_sufiks_focus_out)
 
-        # Wiersz 3: Brak beda (wykrywanie samej mowy mówionej)
         ramka_bed_brak = ttk.Frame(ramka_formularz)
         ramka_bed_brak.grid(row=3, column=0, columnspan=4, sticky="ew", pady=2)
         ramka_bed_brak.columnconfigure(1, weight=1)
@@ -732,7 +835,6 @@ class AplikacjaAudio:
         entry_kol_brak_sufiks.grid(row=0, column=3, sticky="w")
         entry_kol_brak_sufiks.bind("<FocusIn>", lambda _e: self.kolejka_typ_beda_var.set("brak"))
 
-        # Wiersz 4: Przycisk Dodaj do kolejki
         ramka_dodaj = ttk.Frame(ramka_formularz)
         ramka_dodaj.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(8, 0))
 
@@ -747,7 +849,6 @@ class AplikacjaAudio:
         )
         self.przycisk_dodaj_do_kolejki.pack(side="right")
 
-        # Lista kolejki
         ramka_lista = ttk.LabelFrame(self.zawartosc_kolejka, text="Kolejka do przetworzenia", padding=8)
         ramka_lista.pack(fill="both", expand=True)
 
@@ -778,7 +879,6 @@ class AplikacjaAudio:
         self.tabela_kolejki.pack(side="left", fill="both", expand=True)
         pasek_przewijania.pack(side="right", fill="y")
 
-        # Przyciski zarządzania kolejką
         ramka_zarzadzanie = ttk.Frame(ramka_lista)
         ramka_zarzadzanie.pack(fill="x", pady=(6, 0))
 
@@ -802,37 +902,20 @@ class AplikacjaAudio:
         )
         self.przycisk_kol_wyczysc.pack(side="right")
 
-    def _kol_sufiks_focus_in(self, _event):
-        self.kolejka_typ_beda_var.set("custom")
-        if self.kolejka_custom_sufiks_aktywny_placeholder:
-            self.pole_kol_custom_sufiks.delete(0, tk.END)
-            self.pole_kol_custom_sufiks.configure(fg="black")
-            self.kolejka_custom_sufiks_aktywny_placeholder = False
-
-    def _kol_sufiks_focus_out(self, _event):
-        if not self.pole_kol_custom_sufiks.get().strip():
-            self._ustaw_placeholder_sufiksu_kolejki()
-
-    def _ustaw_placeholder_sufiksu_kolejki(self):
-        self.pole_kol_custom_sufiks.delete(0, tk.END)
-        self.pole_kol_custom_sufiks.insert(0, self.kolejka_custom_sufiks_placeholder)
-        self.pole_kol_custom_sufiks.configure(fg="gray")
-        self.kolejka_custom_sufiks_aktywny_placeholder = True
-
     def _przy_wyborze_beda_kolejki(self, _event=None):
         self.kolejka_typ_beda_var.set("zapisany")
         self._aktualizuj_podglad_sufiksu_kolejki()
 
     def _aktualizuj_podglad_sufiksu_kolejki(self):
         nazwa = self.kolejka_wybrany_bed_var.get()
-        if nazwa in self.bedy:
-            info = self.bedy[nazwa]
-            nazwa_pliku = os.path.basename(info["plik"])
-            self.kolejka_bed_sufiks_podglad_var.set(
-                f"Plik: {nazwa_pliku}  |  Sufiks: {info['sufiks']}"
-            )
-        else:
+        if nazwa not in self.bedy:
             self.kolejka_bed_sufiks_podglad_var.set("")
+            return
+
+        info = self.bedy[nazwa]
+        nazwa_pliku = os.path.basename(info["plik"])
+        sufiks_opis = info["sufiks"] if info["sufiks"] else "(brak)"
+        self.kolejka_bed_sufiks_podglad_var.set(f"Plik: {nazwa_pliku}  |  Sufiks: {sufiks_opis}")
 
     def wycentruj_okno(self, okno, szerokosc, wysokosc):
         self.root.update_idletasks()
@@ -898,19 +981,17 @@ class AplikacjaAudio:
 
         for idx, (nazwa_beda, info) in enumerate(self.bedy.items()):
             nazwa_pliku = os.path.basename(info["plik"])
-            wiersz = idx // 2
-            kolumna = idx % 2
             ttk.Radiobutton(
                 self.ramka_lista_bedow,
                 text=f"{nazwa_beda} ({nazwa_pliku})",
                 variable=self.wybrany_bed,
                 value=nazwa_beda,
-            ).grid(row=wiersz, column=kolumna, sticky="w", padx=(0, 25), pady=2)
+            ).grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 25), pady=2)
 
         nazwy_bedow = list(self.bedy.keys())
         self.kolejka_bed_combo["values"] = nazwy_bedow
         if self.kolejka_wybrany_bed_var.get() not in self.bedy and nazwy_bedow:
-            domyslny = "Pasmo popołudniowe" if "Pasmo popołudniowe" in self.bedy else nazwy_bedow[0]
+            domyslny = DOMYSLNY_BED if DOMYSLNY_BED in self.bedy else nazwy_bedow[0]
             self.kolejka_wybrany_bed_var.set(domyslny)
         self._aktualizuj_podglad_sufiksu_kolejki()
         self.dopasuj_rozmiar_okna()
@@ -927,7 +1008,12 @@ class AplikacjaAudio:
 
         self.dopasuj_rozmiar_okna()
 
+    # --- Okna dialogowe z menu ---
+
     def otworz_okno_dodawania_beda(self):
+        if not self._sprawdz_czy_wolno_edytowac("dodaniem własnego beda"):
+            return
+
         okno = tk.Toplevel(self.root)
         okno.withdraw()
         okno.title("Dodaj własnego beda")
@@ -946,30 +1032,8 @@ class AplikacjaAudio:
         )
 
         ttk.Label(ramka, text="Sufiks nazwy pliku:").grid(row=1, column=0, sticky="w", pady=5)
-
-        # Pole sufiksu z placeholderem "_POR" (nie jest traktowany jako rzeczywisty input)
-        placeholder_tekst = "_POR"
-        placeholder_aktywny = {"stan": True}
-
-        pole_sufiks = tk.Entry(ramka, width=22, fg="gray")
-        pole_sufiks.insert(0, placeholder_tekst)
+        pole_sufiks = PoleZPlaceholderem(ramka, placeholder="_POR", width=22)
         pole_sufiks.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=5)
-
-        def przy_kliknieciu(_event):
-            if placeholder_aktywny["stan"]:
-                pole_sufiks.delete(0, tk.END)
-                pole_sufiks.configure(fg="black")
-                placeholder_aktywny["stan"] = False
-
-        def przy_opuszczeniu(_event):
-            if not pole_sufiks.get().strip():
-                pole_sufiks.delete(0, tk.END)
-                pole_sufiks.insert(0, placeholder_tekst)
-                pole_sufiks.configure(fg="gray")
-                placeholder_aktywny["stan"] = True
-
-        pole_sufiks.bind("<FocusIn>", przy_kliknieciu)
-        pole_sufiks.bind("<FocusOut>", przy_opuszczeniu)
 
         ttk.Label(ramka, text="Plik beda:").grid(row=2, column=0, sticky="w", pady=5)
         ttk.Entry(ramka, textvariable=sciezka_var, width=32).grid(
@@ -980,7 +1044,7 @@ class AplikacjaAudio:
             plik = filedialog.askopenfilename(
                 parent=okno,
                 title="Wybierz plik z bedem",
-                filetypes=[("Pliki audio", "*.mp3 *.wav *.flac *.ogg *.m4a"), ("Wszystkie pliki", "*.*")],
+                filetypes=FILTRY_PLIKOW_AUDIO,
             )
             if plik:
                 sciezka_var.set(plik)
@@ -990,11 +1054,7 @@ class AplikacjaAudio:
         def zapisz():
             nazwa = nazwa_var.get().strip()
             sciezka = sciezka_var.get().strip()
-
-            if placeholder_aktywny["stan"]:
-                sufiks = ""
-            else:
-                sufiks = pole_sufiks.get().strip()
+            sufiks = pole_sufiks.pobierz_wartosc()
 
             if not nazwa:
                 messagebox.showwarning("Brak nazwy", "Podaj nazwę dla nowego beda.", parent=okno)
@@ -1008,6 +1068,11 @@ class AplikacjaAudio:
                 messagebox.showwarning("Brak pliku", "Wybierz poprawny plik audio z bedem.", parent=okno)
                 return
 
+            poprawny_sufiks, blad_sufiksu = waliduj_sufiks(sufiks)
+            if not poprawny_sufiks:
+                messagebox.showwarning("Niepoprawny sufiks", blad_sufiksu, parent=okno)
+                return
+
             if not sufiks:
                 potwierdzenie = messagebox.askyesno(
                     "Brak sufiksu",
@@ -1016,10 +1081,12 @@ class AplikacjaAudio:
                 )
                 if not potwierdzenie:
                     return
-                sufiks = "_"
 
             self.bedy[nazwa] = {"plik": sciezka, "sufiks": sufiks, "domyslne": False}
-            self.zapisz_bedy_uzytkownika()
+            if not self.zapisz_bedy_uzytkownika():
+                del self.bedy[nazwa]
+                return
+
             self.odswiez_liste_bedow()
             self.wybrany_bed.set(nazwa)
             self.kolejka_wybrany_bed_var.set(nazwa)
@@ -1036,6 +1103,9 @@ class AplikacjaAudio:
         okno.grab_set()
 
     def otworz_okno_usuwania_beda(self):
+        if not self._sprawdz_czy_wolno_edytowac("usunięciem własnego beda"):
+            return
+
         wlasne = [nazwa for nazwa, info in self.bedy.items() if not info.get("domyslne", False)]
         if not wlasne:
             messagebox.showinfo(
@@ -1063,10 +1133,12 @@ class AplikacjaAudio:
         def usun():
             cel = wybor_var.get()
             if cel in self.bedy:
-                del self.bedy[cel]
-                self.zapisz_bedy_uzytkownika()
+                kopia = self.bedy.pop(cel)
+                if not self.zapisz_bedy_uzytkownika():
+                    self.bedy[cel] = kopia
+                    return
                 if self.wybrany_bed.get() == cel:
-                    self.wybrany_bed.set("Pasmo popołudniowe")
+                    self.wybrany_bed.set(DOMYSLNY_BED)
                 self.odswiez_liste_bedow()
             okno.destroy()
 
@@ -1080,12 +1152,7 @@ class AplikacjaAudio:
         okno.grab_set()
 
     def resetuj_ustawienia(self):
-        if self.przetwarzanie_aktywne:
-            messagebox.showwarning(
-                "Analiza w toku",
-                "Poczekaj na zakończenie aktualnej analizy przed zresetowaniem ustawień.",
-                parent=self.root,
-            )
+        if not self._sprawdz_czy_wolno_edytowac("zresetowaniem ustawień"):
             return
 
         potwierdzenie = messagebox.askyesno(
@@ -1107,13 +1174,14 @@ class AplikacjaAudio:
                 )
                 return
 
+        self._blad_konfiguracji = None
         self.bedy = {k: dict(v) for k, v in DOMYSLNE_BEDY.items()}
         self.standard_tryb_zrodla.set("folder")
         self.folder_wejsciowy.set(DOMYSLNY_FOLDER_WEJSCIOWY)
         self.standard_wybrane_pliki.clear()
         self.standard_pliki_opis_var.set("")
         self.folder_wyjsciowy.set(DOMYSLNY_FOLDER_WYJSCIOWY)
-        self.wybrany_bed.set("Pasmo popołudniowe")
+        self.wybrany_bed.set(DOMYSLNY_BED)
         self.custom_bed_sciezka.set("")
         self.custom_bed_sufiks.set("_CUSTOM")
         self.brak_beda_sufiks.set(DOMYSLNY_SUFIKS_BRAK_BEDA)
@@ -1125,9 +1193,9 @@ class AplikacjaAudio:
         self.kolejka_wybrane_pliki.clear()
         self.kolejka_pliki_opis_var.set("")
         self.kolejka_typ_beda_var.set("zapisany")
-        self.kolejka_wybrany_bed_var.set("Pasmo popołudniowe")
+        self.kolejka_wybrany_bed_var.set(DOMYSLNY_BED)
         self.kolejka_custom_bed_var.set("")
-        self._ustaw_placeholder_sufiksu_kolejki()
+        self.pole_kol_custom_sufiks.resetuj()
         self.kolejka_brak_sufiks_var.set(DOMYSLNY_SUFIKS_BRAK_BEDA)
         self.odswiez_tabele_kolejki()
 
@@ -1189,10 +1257,14 @@ class AplikacjaAudio:
 
     # --- Wybór ścieżek w trybie standardowym ---
 
+    def _katalog_poczatkowy(self, preferowane):
+        for sciezka in preferowane:
+            if sciezka and os.path.isdir(sciezka):
+                return sciezka
+        return KATALOG_SKRYPTU
+
     def wybierz_folder_wejsciowy(self):
-        poczatkowy = self.folder_wejsciowy.get()
-        if not poczatkowy or not os.path.isdir(poczatkowy):
-            poczatkowy = KATALOG_SKRYPTU
+        poczatkowy = self._katalog_poczatkowy([self.folder_wejsciowy.get()])
         sciezka = filedialog.askdirectory(
             title="Wybierz folder z nagraniami",
             initialdir=poczatkowy,
@@ -1202,32 +1274,26 @@ class AplikacjaAudio:
             self.standard_tryb_zrodla.set("folder")
 
     def wybierz_pliki_standard(self):
-        poczatkowy = self.folder_wejsciowy.get()
-        if not poczatkowy or not os.path.isdir(poczatkowy):
-            poczatkowy = (
-                self.ostatni_katalog_kolejki
-                if os.path.isdir(self.ostatni_katalog_kolejki)
-                else KATALOG_SKRYPTU
-            )
+        poczatkowy = self._katalog_poczatkowy([self.folder_wejsciowy.get(), self.ostatni_katalog_kolejki])
         pliki = filedialog.askopenfilenames(
             title="Wybierz pliki audio do analizy",
             initialdir=poczatkowy,
-            filetypes=[("Pliki audio", "*.mp3 *.wav *.flac *.ogg *.m4a"), ("Wszystkie pliki", "*.*")],
+            filetypes=FILTRY_PLIKOW_AUDIO,
         )
         if not pliki:
             return
 
-        unikalne = list(dict.fromkeys(os.path.abspath(p) for p in pliki))
-        unikalne.sort(key=lambda p: os.path.basename(p))
+        unikalne = sorted(
+            dict.fromkeys(os.path.abspath(p) for p in pliki),
+            key=lambda p: os.path.basename(p),
+        )
         self.ostatni_katalog_kolejki = os.path.dirname(unikalne[0])
         self.standard_wybrane_pliki = unikalne
         self.standard_pliki_opis_var.set(formatuj_wybrane_pliki(unikalne))
         self.standard_tryb_zrodla.set("pliki")
 
     def wybierz_folder_wyjsciowy(self):
-        poczatkowy = self.folder_wyjsciowy.get()
-        if not poczatkowy or not os.path.isdir(poczatkowy):
-            poczatkowy = KATALOG_SKRYPTU
+        poczatkowy = self._katalog_poczatkowy([self.folder_wyjsciowy.get()])
         sciezka = filedialog.askdirectory(
             title="Wybierz folder do zapisu wyników",
             initialdir=poczatkowy,
@@ -1238,7 +1304,7 @@ class AplikacjaAudio:
     def wybierz_customowy_bed(self):
         sciezka = filedialog.askopenfilename(
             title="Wybierz plik z własnym bedem",
-            filetypes=[("Pliki audio", "*.mp3 *.wav *.flac *.ogg *.m4a"), ("Wszystkie pliki", "*.*")],
+            filetypes=FILTRY_PLIKOW_AUDIO,
         )
         if sciezka:
             self.custom_bed_sciezka.set(sciezka)
@@ -1247,21 +1313,19 @@ class AplikacjaAudio:
     # --- Obsługa kolejki ---
 
     def wybierz_pliki_kolejki(self):
-        poczatkowy = (
-            self.ostatni_katalog_kolejki
-            if os.path.isdir(self.ostatni_katalog_kolejki)
-            else KATALOG_SKRYPTU
-        )
+        poczatkowy = self._katalog_poczatkowy([self.ostatni_katalog_kolejki])
         pliki = filedialog.askopenfilenames(
             title="Wybierz pliki audio dla pozycji w kolejce",
             initialdir=poczatkowy,
-            filetypes=[("Pliki audio", "*.mp3 *.wav *.flac *.ogg *.m4a"), ("Wszystkie pliki", "*.*")],
+            filetypes=FILTRY_PLIKOW_AUDIO,
         )
         if not pliki:
             return
 
-        unikalne = list(dict.fromkeys(os.path.abspath(p) for p in pliki))
-        unikalne.sort(key=lambda p: os.path.basename(p))
+        unikalne = sorted(
+            dict.fromkeys(os.path.abspath(p) for p in pliki),
+            key=lambda p: os.path.basename(p),
+        )
         self.ostatni_katalog_kolejki = os.path.dirname(unikalne[0])
         self.kolejka_wybrane_pliki = unikalne
         self.kolejka_pliki_opis_var.set(formatuj_wybrane_pliki(unikalne))
@@ -1276,11 +1340,64 @@ class AplikacjaAudio:
         sciezka = filedialog.askopenfilename(
             title="Wybierz plik customowego beda",
             initialdir=KATALOG_SKRYPTU,
-            filetypes=[("Pliki audio", "*.mp3 *.wav *.flac *.ogg *.m4a"), ("Wszystkie pliki", "*.*")],
+            filetypes=FILTRY_PLIKOW_AUDIO,
         )
         if sciezka:
             self.kolejka_custom_bed_var.set(sciezka)
             self.kolejka_typ_beda_var.set("custom")
+
+    def _pobierz_beda_dla_kolejki(self):
+        typ_beda = self.kolejka_typ_beda_var.get()
+
+        if typ_beda == "zapisany":
+            nazwa_beda = self.kolejka_wybrany_bed_var.get()
+            if nazwa_beda not in self.bedy:
+                messagebox.showwarning("Brak beda", "Wybierz zapisanego beda z listy.", parent=self.root)
+                return None
+            sciezka_bedu = self.sciezka_zapisanego_beda(nazwa_beda)
+            if not os.path.isfile(sciezka_bedu):
+                messagebox.showerror(
+                    "Brak pliku beda", f"Nie znaleziono pliku beda:\n{sciezka_bedu}", parent=self.root
+                )
+                return None
+            return sciezka_bedu, self.bedy[nazwa_beda]["sufiks"], nazwa_beda
+
+        if typ_beda == "brak":
+            sufiks = self.kolejka_brak_sufiks_var.get().strip()
+            poprawny, blad = waliduj_sufiks(sufiks)
+            if not poprawny:
+                messagebox.showwarning("Niepoprawny sufiks", blad, parent=self.root)
+                return None
+            return None, sufiks, "Brak beda"
+
+        sciezka_bedu = self.kolejka_custom_bed_var.get().strip()
+        if not sciezka_bedu or not os.path.isfile(sciezka_bedu):
+            messagebox.showwarning(
+                "Brak pliku beda",
+                "Wybierz poprawny plik audio dla customowego beda.",
+                parent=self.root,
+            )
+            return None
+
+        sufiks = self.pole_kol_custom_sufiks.pobierz_wartosc()
+        poprawny, blad = waliduj_sufiks(sufiks)
+        if not poprawny:
+            messagebox.showwarning("Niepoprawny sufiks", blad, parent=self.root)
+            self.pole_kol_custom_sufiks.focus_set()
+            return None
+
+        if not sufiks:
+            potwierdzenie = messagebox.askyesno(
+                "Brak sufiksu",
+                "Nie podano sufiksu nazwy pliku dla customowego beda.\n"
+                "Czy na pewno chcesz dodać tę pozycję bez sufiksu?",
+                parent=self.root,
+            )
+            if not potwierdzenie:
+                self.pole_kol_custom_sufiks.focus_set()
+                return None
+
+        return sciezka_bedu, sufiks, f"Custom ({os.path.basename(sciezka_bedu)})"
 
     def dodaj_do_kolejki(self):
         if self.przetwarzanie_aktywne:
@@ -1298,56 +1415,13 @@ class AplikacjaAudio:
                 )
                 return
 
-        wybrane_pliki = sorted(wybrane_pliki, key=lambda p: os.path.basename(p))
+        wynik_beda = self._pobierz_beda_dla_kolejki()
+        if wynik_beda is None:
+            return
 
-        typ_beda = self.kolejka_typ_beda_var.get()
-        if typ_beda == "zapisany":
-            nazwa_beda = self.kolejka_wybrany_bed_var.get()
-            if nazwa_beda not in self.bedy:
-                messagebox.showwarning("Brak beda", "Wybierz zapisanego beda z listy.", parent=self.root)
-                return
-            sciezka_bedu = self.sciezka_zapisanego_beda(nazwa_beda)
-            if not os.path.isfile(sciezka_bedu):
-                messagebox.showerror(
-                    "Brak pliku beda", f"Nie znaleziono pliku beda:\n{sciezka_bedu}", parent=self.root
-                )
-                return
-            sufiks = self.bedy[nazwa_beda]["sufiks"]
-            etykieta_beda = nazwa_beda
-        elif typ_beda == "brak":
-            sciezka_bedu = None
-            sufiks = self.kolejka_brak_sufiks_var.get().strip()
-            etykieta_beda = "Brak beda"
-        else:
-            sciezka_bedu = self.kolejka_custom_bed_var.get().strip()
-            if not sciezka_bedu or not os.path.isfile(sciezka_bedu):
-                messagebox.showwarning(
-                    "Brak pliku beda",
-                    "Wybierz poprawny plik audio dla customowego beda.",
-                    parent=self.root,
-                )
-                return
-
-            if self.kolejka_custom_sufiks_aktywny_placeholder:
-                sufiks = ""
-            else:
-                sufiks = self.pole_kol_custom_sufiks.get().strip()
-
-            if not sufiks:
-                potwierdzenie = messagebox.askyesno(
-                    "Brak sufiksu",
-                    "Nie podano sufiksu nazwy pliku dla customowego beda.\n"
-                    "Czy na pewno chcesz dodać tę pozycję bez sufiksu?",
-                    parent=self.root,
-                )
-                if not potwierdzenie:
-                    self.pole_kol_custom_sufiks.focus_set()
-                    return
-
-            etykieta_beda = f"Custom ({os.path.basename(sciezka_bedu)})"
-
+        sciezka_bedu, sufiks, etykieta_beda = wynik_beda
         pozycja = {
-            "pliki": wybrane_pliki,
+            "pliki": sorted(wybrane_pliki, key=lambda p: os.path.basename(p)),
             "etykieta_beda": etykieta_beda,
             "sciezka_bedu": sciezka_bedu,
             "sufiks": sufiks,
@@ -1356,12 +1430,11 @@ class AplikacjaAudio:
         self.kolejka.append(pozycja)
         self.odswiez_tabele_kolejki()
 
-        # Wyczyść pola formularza pod kolejną pozycję
         self.kolejka_wybrane_pliki = []
         self.kolejka_pliki_opis_var.set("")
-        if typ_beda == "custom":
+        if self.kolejka_typ_beda_var.get() == "custom":
             self.kolejka_custom_bed_var.set("")
-            self._ustaw_placeholder_sufiksu_kolejki()
+            self.pole_kol_custom_sufiks.resetuj()
 
     def odswiez_tabele_kolejki(self, zaznacz_indeks=None):
         for iid in self.tabela_kolejki.get_children():
@@ -1447,10 +1520,8 @@ class AplikacjaAudio:
 
         aktywna_zakladka = self.notebook.index(self.notebook.select())
         for idx in (0, 1):
-            if aktywne_przetwarzanie and idx != aktywna_zakladka:
-                self.notebook.tab(idx, state="disabled")
-            else:
-                self.notebook.tab(idx, state="normal")
+            stan_zakladki = "disabled" if (aktywne_przetwarzanie and idx != aktywna_zakladka) else "normal"
+            self.notebook.tab(idx, state=stan_zakladki)
 
     # --- Logowanie, postęp i okno zakończenia ---
 
@@ -1545,7 +1616,70 @@ class AplikacjaAudio:
 
         self.root.after(0, _odblokuj)
 
-    # --- Uruchamianie analizy (tryb standardowy / kolejka) ---
+    # --- Walidacja i uruchamianie analizy ---
+
+    def _odczytaj_prog(self):
+        try:
+            prog = float(self.prog_var.get())
+        except (tk.TclError, ValueError):
+            messagebox.showwarning(
+                "Niepoprawny próg",
+                "Podaj poprawną wartość liczbową progu podobieństwa (np. 0.35).",
+                parent=self.root,
+            )
+            return None
+
+        if not (0.0 <= prog <= 1.0):
+            messagebox.showwarning(
+                "Niepoprawny próg",
+                "Próg podobieństwa musi mieścić się w przedziale od 0.00 do 1.00.",
+                parent=self.root,
+            )
+            return None
+
+        return prog
+
+    def _pobierz_beda_standard(self):
+        bed = self.wybrany_bed.get()
+
+        if bed == "Brak":
+            sufiks = self.brak_beda_sufiks.get().strip()
+            poprawny, blad = waliduj_sufiks(sufiks)
+            if not poprawny:
+                messagebox.showwarning("Niepoprawny sufiks", blad, parent=self.root)
+                return None
+            return None, sufiks
+
+        if bed == "Custom":
+            sciezka_bedu = self.custom_bed_sciezka.get().strip()
+            sufiks = self.custom_bed_sufiks.get().strip()
+            if not sciezka_bedu or not os.path.isfile(sciezka_bedu):
+                messagebox.showwarning(
+                    "Brak pliku beda",
+                    "Wybierz poprawny plik audio dla jednorazowego customowego beda.",
+                    parent=self.root,
+                )
+                return None
+            poprawny, blad = waliduj_sufiks(sufiks)
+            if not poprawny:
+                messagebox.showwarning("Niepoprawny sufiks", blad, parent=self.root)
+                return None
+            return sciezka_bedu, sufiks
+
+        if bed not in self.bedy:
+            messagebox.showwarning("Brak beda", "Wybierz poprawny zapisany bed.", parent=self.root)
+            return None
+
+        info = self.bedy[bed]
+        sciezka_bedu = self.sciezka_zapisanego_beda(bed)
+        if not os.path.isfile(sciezka_bedu):
+            messagebox.showerror(
+                "Brak pliku beda",
+                f"Nie znaleziono pliku:\n{sciezka_bedu}",
+                parent=self.root,
+            )
+            return None
+        return sciezka_bedu, info["sufiks"]
 
     def uruchom_akcje_glowna(self):
         aktywna = self.notebook.index(self.notebook.select())
@@ -1558,10 +1692,13 @@ class AplikacjaAudio:
         if self.przetwarzanie_aktywne:
             return
 
+        prog = self._odczytaj_prog()
+        if prog is None:
+            return
+
         tryb_zrodla = self.standard_tryb_zrodla.get()
         folder_we = self.folder_wejsciowy.get().strip()
         folder_wy = self.folder_wyjsciowy.get().strip()
-        bed = self.wybrany_bed.get()
         wybrane_pliki = None
 
         if tryb_zrodla == "folder":
@@ -1572,20 +1709,17 @@ class AplikacjaAudio:
                 return
         else:
             wybrane_pliki = list(self.standard_wybrane_pliki)
-
             if not wybrane_pliki:
                 messagebox.showwarning(
                     "Brak plików", "Wybierz pliki audio do analizy.", parent=self.root
                 )
                 return
-
             for sciezka in wybrane_pliki:
                 if not os.path.isfile(sciezka):
                     messagebox.showwarning(
                         "Niepoprawny plik", f"Nie znaleziono pliku:\n{sciezka}", parent=self.root
                     )
                     return
-
             wybrane_pliki = sorted(wybrane_pliki, key=lambda p: os.path.basename(p))
 
         if not folder_wy:
@@ -1594,30 +1728,13 @@ class AplikacjaAudio:
             )
             return
 
-        if bed == "Brak":
-            sciezka_bedu = None
-            sufiks = self.brak_beda_sufiks.get().strip()
-        elif bed == "Custom":
-            sciezka_bedu = self.custom_bed_sciezka.get().strip()
-            sufiks = self.custom_bed_sufiks.get().strip()
-            if not sciezka_bedu or not os.path.isfile(sciezka_bedu):
-                messagebox.showwarning(
-                    "Brak pliku beda",
-                    "Wybierz poprawny plik audio dla jednorazowego customowego beda.",
-                    parent=self.root,
-                )
-                return
-        else:
-            info = self.bedy[bed]
-            sufiks = info["sufiks"]
-            sciezka_bedu = self.sciezka_zapisanego_beda(bed)
-            if not os.path.isfile(sciezka_bedu):
-                messagebox.showerror(
-                    "Brak pliku beda",
-                    f"Nie znaleziono pliku:\n{sciezka_bedu}",
-                    parent=self.root,
-                )
-                return
+        wynik_beda = self._pobierz_beda_standard()
+        if wynik_beda is None:
+            return
+        sciezka_bedu, sufiks = wynik_beda
+
+        uzyj_side = self.side_var.get()
+        scalaj_przerwy = self.scalaj_przerwy_var.get()
 
         self.przetwarzanie_aktywne = True
         self._ustaw_stan_interfejsu(True)
@@ -1630,9 +1747,9 @@ class AplikacjaAudio:
                 folder_wy,
                 sciezka_bedu,
                 sufiks,
-                self.prog_var.get(),
-                self.side_var.get(),
-                self.scalaj_przerwy_var.get(),
+                prog,
+                uzyj_side,
+                scalaj_przerwy,
                 wybrane_pliki,
             ),
             daemon=True,
@@ -1641,6 +1758,10 @@ class AplikacjaAudio:
 
     def uruchom_kolejke(self):
         if self.przetwarzanie_aktywne:
+            return
+
+        prog = self._odczytaj_prog()
+        if prog is None:
             return
 
         if not self.kolejka:
@@ -1658,7 +1779,6 @@ class AplikacjaAudio:
             )
             return
 
-        # Sprawdź przed startem, czy wszystkie pliki nadal istnieją
         for idx, poz in enumerate(self.kolejka, start=1):
             if poz["sciezka_bedu"] is not None and not os.path.isfile(poz["sciezka_bedu"]):
                 messagebox.showerror(
@@ -1688,6 +1808,8 @@ class AplikacjaAudio:
             }
             for poz in self.kolejka
         ]
+        uzyj_side = self.side_var.get()
+        scalaj_przerwy = self.scalaj_przerwy_var.get()
 
         self.przetwarzanie_aktywne = True
         self._ustaw_stan_interfejsu(True)
@@ -1695,18 +1817,120 @@ class AplikacjaAudio:
 
         watek = threading.Thread(
             target=self.proces_kolejki,
-            args=(
-                kopia_kolejki,
-                folder_wy,
-                self.prog_var.get(),
-                self.side_var.get(),
-                self.scalaj_przerwy_var.get(),
-            ),
+            args=(kopia_kolejki, folder_wy, prog, uzyj_side, scalaj_przerwy),
             daemon=True,
         )
         watek.start()
 
     # --- Rdzeń przetwarzania audio ---
+
+    def _zapewnij_segmenter(self):
+        if self.seg is None:
+            self.loguj("Ładowanie modelu inaSpeechSegmenter...")
+            self.seg = Segmenter(detect_gender=False)
+
+    def _analizuj_plik_bez_beda(self, segmentation, audio, prog, uzyj_side):
+        y_mid, y_side, czy_stereo = sygnaly_mid_side_z_audiosegment(audio, sr=SR)
+        dlugosc_y = len(y_mid)
+        uzyj_stereo = uzyj_side and czy_stereo
+        dopasowane = []
+
+        for label, start, stop in segmentation:
+            if label != "speech" or (stop - start) < MIN_DLUGOSC_BEZ_BEDA_SEK:
+                continue
+
+            start_probka = max(0, int(start * SR))
+            stop_probka = min(dlugosc_y, int(stop * SR))
+            frag_mid = y_mid[start_probka:stop_probka]
+            frag_side = y_side[start_probka:stop_probka] if y_side is not None else None
+
+            pasuje, wynik = ocen_mowe_bez_beda(
+                frag_mid, frag_side, sr=SR, uzyj_side=uzyj_stereo, prog=prog
+            )
+            self.loguj(f"    {start:.1f}s - {stop:.1f}s | mowa: {wynik:.2f} | zapis: {pasuje}")
+            if pasuje:
+                dopasowane.append((start, stop, 0.0))
+
+        return dopasowane
+
+    def _analizuj_plik_z_bedem(self, segmentation, audio, wzorzec_beda, prog, uzyj_side):
+        y_caly = sygnal_z_audiosegment(audio, sr=SR, side=uzyj_side)
+        dlugosc_y = len(y_caly)
+        dlugosc_beda_sek = wzorzec_beda["dlugosc_sek"]
+        dopasowane = []
+
+        for label, start, stop in segmentation:
+            if label != "speech":
+                continue
+
+            dlugosc_frag = stop - start
+            if dlugosc_frag < MIN_DLUGOSC_SEK:
+                continue
+
+            # Krótkie wypowiedzi (0.6-2.0 s) analizujemy w oknie 2.0 s z kontekstem otoczenia
+            if dlugosc_frag < MIN_OKNO_ANALIZY_SEK:
+                srodek = 0.5 * (start + stop)
+                analiza_start = max(0.0, srodek - 0.5 * MIN_OKNO_ANALIZY_SEK)
+                analiza_stop = min(dlugosc_y / SR, analiza_start + MIN_OKNO_ANALIZY_SEK)
+                analiza_start = max(0.0, analiza_stop - MIN_OKNO_ANALIZY_SEK)
+            else:
+                analiza_start = start
+                analiza_stop = stop
+
+            start_probka = max(0, int(analiza_start * SR))
+            stop_probka = min(dlugosc_y, int(analiza_stop * SR))
+            y_frag = y_caly[start_probka:stop_probka]
+
+            pasuje, wynik, poz_beda = czy_gra_podklad(y_frag, wzorzec_beda, sr=SR, prog=prog)
+            if dlugosc_beda_sek > 0 and analiza_start != start:
+                poz_beda = (poz_beda + (start - analiza_start)) % dlugosc_beda_sek
+
+            self.loguj(
+                f"    {start:.1f}s - {stop:.1f}s | podobieństwo: {wynik:.2f} | zapis: {pasuje}"
+            )
+            if pasuje:
+                dopasowane.append((start, stop, poz_beda))
+
+        return dopasowane
+
+    def _dolacz_dopasowane_wycinki(
+        self, polaczona_mowa, audio, dopasowane, odstep, scalaj_przerwy, tryb_bez_beda, dlugosc_beda_sek
+    ):
+        if not dopasowane:
+            return polaczona_mowa
+
+        if scalaj_przerwy:
+            if tryb_bez_beda:
+                przedzialy = scal_fragmenty_bez_beda(dopasowane)
+            else:
+                przedzialy = scal_fragmenty_na_bedzie(dopasowane, dlugosc_beda_sek)
+            if len(przedzialy) < len(dopasowane):
+                self.loguj(
+                    f"    Scalono {len(dopasowane)} fragmentów w {len(przedzialy)} płynnych wejść."
+                )
+        else:
+            przedzialy = [(s, e) for s, e, _ in dopasowane]
+
+        dlugosc_audio_ms = len(audio)
+        margines_sek = MARGINES_KRAWEDZI_SEK if scalaj_przerwy else 0.0
+        poprz_stop_ms = 0
+
+        for start_s, stop_s in przedzialy:
+            start_ms = max(poprz_stop_ms, int((start_s - margines_sek) * 1000))
+            stop_ms = min(dlugosc_audio_ms, int((stop_s + margines_sek) * 1000))
+            if stop_ms <= start_ms:
+                continue
+
+            wycinek = audio[start_ms:stop_ms]
+            if len(wycinek) > 2 * FADE_KRAWEDZI_MS:
+                wycinek = wycinek.fade_in(FADE_KRAWEDZI_MS).fade_out(FADE_KRAWEDZI_MS)
+
+            if len(polaczona_mowa) > 0:
+                polaczona_mowa += odstep
+            polaczona_mowa += wycinek
+            poprz_stop_ms = stop_ms
+
+        return polaczona_mowa
 
     def _przetworz_zestaw_plikow(
         self,
@@ -1729,112 +1953,26 @@ class AplikacjaAudio:
             self.loguj(f"  Plik: {os.path.basename(sciezka_pliku)}")
             segmentation = self.seg(sciezka_pliku)
             audio = AudioSegment.from_file(sciezka_pliku)
-            dlugosc_audio_ms = len(audio)
-            dopasowane = []
 
             if tryb_bez_beda:
-                y_mid, y_side, czy_stereo = sygnaly_mid_side_z_audiosegment(audio, sr=SR)
-                dlugosc_y = len(y_mid)
-                uzyj_stereo = uzyj_side and czy_stereo
-
-                for label, start, stop in segmentation:
-                    if label != "speech":
-                        continue
-
-                    dlugosc_frag = stop - start
-                    if dlugosc_frag < MIN_DLUGOSC_BEZ_BEDA_SEK:
-                        continue
-
-                    start_probka = max(0, int(start * SR))
-                    stop_probka = min(dlugosc_y, int(stop * SR))
-                    frag_mid = y_mid[start_probka:stop_probka]
-                    frag_side = y_side[start_probka:stop_probka] if y_side is not None else None
-
-                    pasuje, wynik = ocen_mowe_bez_beda(
-                        frag_mid,
-                        frag_side,
-                        sr=SR,
-                        uzyj_side=uzyj_stereo,
-                        prog=prog,
-                    )
-                    self.loguj(
-                        f"    {start:.1f}s - {stop:.1f}s | mowa: {wynik:.2f} | zapis: {pasuje}"
-                    )
-
-                    if pasuje:
-                        dopasowane.append((start, stop, 0.0))
+                dopasowane = self._analizuj_plik_bez_beda(segmentation, audio, prog, uzyj_side)
             else:
-                y_caly = sygnal_z_audiosegment(audio, sr=SR, side=uzyj_side)
-                dlugosc_y = len(y_caly)
+                dopasowane = self._analizuj_plik_z_bedem(
+                    segmentation, audio, wzorzec_beda, prog, uzyj_side
+                )
 
-                for label, start, stop in segmentation:
-                    if label != "speech":
-                        continue
+            polaczona_mowa = self._dolacz_dopasowane_wycinki(
+                polaczona_mowa,
+                audio,
+                dopasowane,
+                odstep,
+                scalaj_przerwy,
+                tryb_bez_beda,
+                dlugosc_beda_sek,
+            )
 
-                    dlugosc_frag = stop - start
-                    if dlugosc_frag < MIN_DLUGOSC_SEK:
-                        continue
-
-                    # Krótkie wypowiedzi (0.6-2.0 s) analizujemy w oknie 2.0 s z kontekstem otoczenia
-                    if dlugosc_frag < MIN_OKNO_ANALIZY_SEK:
-                        srodek = 0.5 * (start + stop)
-                        analiza_start = max(0.0, srodek - 0.5 * MIN_OKNO_ANALIZY_SEK)
-                        analiza_stop = min(dlugosc_y / SR, analiza_start + MIN_OKNO_ANALIZY_SEK)
-                        analiza_start = max(0.0, analiza_stop - MIN_OKNO_ANALIZY_SEK)
-                    else:
-                        analiza_start = start
-                        analiza_stop = stop
-
-                    start_probka = max(0, int(analiza_start * SR))
-                    stop_probka = min(dlugosc_y, int(analiza_stop * SR))
-                    y_frag = y_caly[start_probka:stop_probka]
-
-                    pasuje, wynik, poz_beda = czy_gra_podklad(
-                        y_frag, wzorzec_beda, sr=SR, prog=prog
-                    )
-                    if dlugosc_beda_sek > 0 and analiza_start != start:
-                        poz_beda = (poz_beda + (start - analiza_start)) % dlugosc_beda_sek
-
-                    self.loguj(
-                        f"    {start:.1f}s - {stop:.1f}s | podobieństwo: {wynik:.2f} | zapis: {pasuje}"
-                    )
-
-                    if pasuje:
-                        dopasowane.append((start, stop, poz_beda))
-
-            if dopasowane:
-                if scalaj_przerwy:
-                    if tryb_bez_beda:
-                        przedzialy = scal_fragmenty_bez_beda(dopasowane)
-                    else:
-                        przedzialy = scal_fragmenty_na_bedzie(dopasowane, dlugosc_beda_sek)
-                    if len(przedzialy) < len(dopasowane):
-                        self.loguj(
-                            f"    Scalono {len(dopasowane)} fragmentów w {len(przedzialy)} płynnych wejść."
-                        )
-                else:
-                    przedzialy = [(s, e) for s, e, _ in dopasowane]
-
-                poprz_stop_ms = 0
-                for start_s, stop_s in przedzialy:
-                    if scalaj_przerwy:
-                        start_ms = max(poprz_stop_ms, int((start_s - MARGINES_KRAWEDZI_SEK) * 1000))
-                        stop_ms = min(dlugosc_audio_ms, int((stop_s + MARGINES_KRAWEDZI_SEK) * 1000))
-                    else:
-                        start_ms = max(poprz_stop_ms, int(start_s * 1000))
-                        stop_ms = min(dlugosc_audio_ms, int(stop_s * 1000))
-
-                    if stop_ms <= start_ms:
-                        continue
-
-                    wycinek = audio[start_ms:stop_ms]
-                    if len(wycinek) > 2 * FADE_KRAWEDZI_MS:
-                        wycinek = wycinek.fade_in(FADE_KRAWEDZI_MS).fade_out(FADE_KRAWEDZI_MS)
-
-                    if len(polaczona_mowa) > 0:
-                        polaczona_mowa += odstep
-                    polaczona_mowa += wycinek
-                    poprz_stop_ms = stop_ms
+            # Zwolnij bufor PCM przed dekodowaniem kolejnego pliku (niższy szczytowy RAM)
+            audio = None
 
             if po_pliku is not None:
                 po_pliku()
@@ -1879,9 +2017,7 @@ class AplikacjaAudio:
                 )
                 return
 
-            if self.seg is None:
-                self.loguj("Ładowanie modelu inaSpeechSegmenter...")
-                self.seg = Segmenter(detect_gender=False)
+            self._zapewnij_segmenter()
 
             if sciezka_bedu is None:
                 self.loguj(f"Tryb bez beda: wykrywanie mowy mówionej (Side={uzyj_side})...")
@@ -1892,7 +2028,7 @@ class AplikacjaAudio:
                 wzorzec_beda = przygotuj_wzorzec_beda(y_podklad, sr=SR)
 
             self.ustaw_postep(0, len(pliki_audio))
-            odstep = AudioSegment.silent(duration=300)
+            odstep = AudioSegment.silent(duration=ODSTEP_CISZY_MS)
             zapisane_pliki = []
             postep = {"wartosc": 0}
 
@@ -1936,15 +2072,12 @@ class AplikacjaAudio:
     ):
         try:
             os.makedirs(folder_wy, exist_ok=True)
-
-            if self.seg is None:
-                self.loguj("Ładowanie modelu inaSpeechSegmenter...")
-                self.seg = Segmenter(detect_gender=False)
+            self._zapewnij_segmenter()
 
             lacznie_plikow = sum(len(poz["pliki"]) for poz in pozycje)
             self.ustaw_postep(0, max(lacznie_plikow, 1))
 
-            odstep = AudioSegment.silent(duration=300)
+            odstep = AudioSegment.silent(duration=ODSTEP_CISZY_MS)
             cache_bedow = {}
             zapisane_pliki = []
             zajete_sciezki = set()
@@ -2010,7 +2143,6 @@ class AplikacjaAudio:
                     liczba_bledow += 1
                     self.ustaw_status_pozycji_kolejki(idx, "Błąd")
                     self.loguj(f"  BŁĄD w pozycji #{numer}: {blad_poz}")
-                    # Dopełnij postęp dla pominiętych plików tej pozycji
                     postep["wartosc"] = sum(len(p["pliki"]) for p in pozycje[:numer])
                     self.ustaw_postep(postep["wartosc"])
 
