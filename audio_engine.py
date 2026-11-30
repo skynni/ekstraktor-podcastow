@@ -65,6 +65,50 @@ DOMYSLNY_SIDE = True
 DOMYSLNE_SCALANIE_PRZERW = True
 DOMYSLNY_SUFIKS_BRAK_BEDA = "_MOWA"
 
+DEFINICJE_SKROTOW = [
+    ("start", "Rozpocznij analizę / Przetwórz kolejkę", "Ctrl+Return", False),
+    ("przerwij_lub_wroc", "Przerwij analizę / Wróć z Ustawień", "Esc", False),
+    ("usun_z_kolejki", "Usuń zaznaczoną pozycję z kolejki", "Del", True),
+    ("otworz_wyniki", "Otwórz folder wyników", "Ctrl+Shift+O", False),
+    ("otworz_ustawienia", "Otwórz / zamknij Ustawienia", "Ctrl+,", False),
+    ("przelacz_tryb", "Przełącz tryb (Pojedyncze pasmo / Kolejka)", "Ctrl+Tab", False),
+]
+DOMYSLNE_SKROTY = {klucz: dom for klucz, _etyk, dom, _lokalny in DEFINICJE_SKROTOW}
+ETYKIETY_SKROTOW = {klucz: etyk for klucz, etyk, _dom, _lokalny in DEFINICJE_SKROTOW}
+SKROTY_LOKALNE_TABELI = {klucz for klucz, _etyk, _dom, lokalny in DEFINICJE_SKROTOW if lokalny}
+
+ZAREZERWOWANE_SKROTY_SYSTEMOWE = {
+    "Ctrl+C",
+    "Ctrl+V",
+    "Ctrl+X",
+    "Ctrl+A",
+    "Ctrl+Z",
+    "Ctrl+Y",
+    "Alt+F4",
+    "Alt+Tab",
+}
+
+_KLAWISZE_FUNKCYJNE_BEZ_MODYFIKATORA = {
+    "Esc",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5",
+    "F6",
+    "F7",
+    "F8",
+    "F9",
+    "F10",
+    "F11",
+    "F12",
+}
+_KLAWISZE_LOKALNE_BEZ_MODYFIKATORA = _KLAWISZE_FUNKCYJNE_BEZ_MODYFIKATORA | {
+    "Del",
+    "Backspace",
+    "Ins",
+}
+
 ROZSZERZENIA_AUDIO = (".mp3", ".wav", ".flac", ".ogg", ".m4a")
 ROZSZERZENIA_WEJSCIOWE = ROZSZERZENIA_AUDIO + (".zip",)
 
@@ -147,6 +191,17 @@ def _skonfiguruj_srodowisko_portable():
 _skonfiguruj_srodowisko_portable()
 
 
+def czy_dostepny_ffmpeg():
+    """Sprawdza, czy dostępny jest plik wykonywalny ffmpeg (lokalnie w bin/ lub w PATH)."""
+    konwerter = getattr(AudioSegment, "converter", None)
+    if konwerter:
+        if os.path.isfile(konwerter):
+            return True
+        if shutil.which(konwerter):
+            return True
+    return shutil.which("ffmpeg") is not None
+
+
 # --- Konfiguracja bedów i ustawień interfejsu ---
 
 
@@ -208,6 +263,125 @@ def znajdz_ikone_aplikacji():
     return None
 
 
+def normalizuj_skrot(sekwencja):
+    """Normalizuje zapis skrótu klawiszowego (ujednolica Enter -> Return i wielkość liter)."""
+    if not sekwencja or not isinstance(sekwencja, str):
+        return ""
+    tekst = sekwencja.strip()
+    if not tekst:
+        return ""
+    czesci = [c.strip() for c in tekst.split("+") if c.strip()]
+    if not czesci:
+        return ""
+    modyfikatory = []
+    klawisz = ""
+    kolejnosc_mod = ("Ctrl", "Alt", "Shift", "Meta")
+    mapa_mod = {"ctrl": "Ctrl", "control": "Ctrl", "alt": "Alt", "shift": "Shift", "meta": "Meta"}
+    mapa_klawiszy = {
+        "enter": "Return",
+        "return": "Return",
+        "escape": "Esc",
+        "esc": "Esc",
+        "delete": "Del",
+        "del": "Del",
+        "insert": "Ins",
+        "ins": "Ins",
+        "space": "Space",
+        "backspace": "Backspace",
+        "tab": "Tab",
+        "backtab": "Tab",
+        "pgup": "PgUp",
+        "pageup": "PgUp",
+        "pgdown": "PgDown",
+        "pagedown": "PgDown",
+        "home": "Home",
+        "end": "End",
+        "up": "Up",
+        "down": "Down",
+        "left": "Left",
+        "right": "Right",
+    }
+    for cz in czesci:
+        low = cz.lower()
+        if low in mapa_mod:
+            kan = mapa_mod[low]
+            if kan not in modyfikatory:
+                modyfikatory.append(kan)
+        else:
+            if low in mapa_klawiszy:
+                klawisz = mapa_klawiszy[low]
+            elif len(cz) == 1:
+                klawisz = cz.upper()
+            elif low.startswith("f") and low[1:].isdigit():
+                klawisz = "F" + low[1:]
+            else:
+                klawisz = cz
+    if not klawisz:
+        return ""
+    posortowane_mod = [m for m in kolejnosc_mod if m in modyfikatory]
+    return "+".join([*posortowane_mod, klawisz])
+
+
+def formatuj_skrot_do_wyswietlenia(sekwencja):
+    """Zwraca przyjazną etykietę skrótu (np. Ctrl+Return -> Ctrl+Enter)."""
+    norm = normalizuj_skrot(sekwencja)
+    if not norm:
+        return "(brak)"
+    czesci = norm.split("+")
+    if czesci[-1] == "Return":
+        czesci[-1] = "Enter"
+    elif czesci[-1] == "Del":
+        czesci[-1] = "Delete"
+    return "+".join(czesci)
+
+
+def waliduj_skrot(klucz_akcji, sekwencja, aktualne_skroty):
+    """Sprawdza poprawność skrótu: kolizje z innymi akcjami, klawisze systemowe i pisanie tekstu."""
+    if klucz_akcji not in DOMYSLNE_SKROTY:
+        return False, "Nieznana akcja skrótu klawiszowego."
+
+    norm = normalizuj_skrot(sekwencja)
+    if not norm:
+        return True, None  # Pusta wartość oznacza wyłączenie skrótu
+
+    if norm in ZAREZERWOWANE_SKROTY_SYSTEMOWE:
+        return (
+            False,
+            f"Skrót '{formatuj_skrot_do_wyswietlenia(norm)}' jest zarezerwowany przez system lub edycję tekstu.",
+        )
+
+    czesci = norm.split("+")
+    klawisz = czesci[-1]
+    modyfikatory = set(czesci[:-1])
+    ma_ctrl_lub_alt = bool(modyfikatory & {"Ctrl", "Alt"})
+    jest_lokalny = klucz_akcji in SKROTY_LOKALNE_TABELI
+
+    if not ma_ctrl_lub_alt:
+        dozwolone = (
+            _KLAWISZE_LOKALNE_BEZ_MODYFIKATORA
+            if jest_lokalny
+            else _KLAWISZE_FUNKCYJNE_BEZ_MODYFIKATORA
+        )
+        if klawisz not in dozwolone:
+            return (
+                False,
+                "Aby nie blokować wpisywania tekstu w polach, użyj kombinacji z Ctrl lub Alt "
+                "(albo klawisza funkcyjnego F1-F12 / Esc).",
+            )
+
+    for inny_klucz, inny_skrot in aktualne_skroty.items():
+        if inny_klucz == klucz_akcji:
+            continue
+        if normalizuj_skrot(inny_skrot) == norm:
+            nazwa_innej = ETYKIETY_SKROTOW.get(inny_klucz, inny_klucz)
+            return (
+                False,
+                f"Skrót '{formatuj_skrot_do_wyswietlenia(norm)}' jest już przypisany do akcji:\n{nazwa_innej}.",
+            )
+
+    return True, None
+
+
 def wczytaj_ustawienia_ui():
     domyslne = {
         "motyw": "auto",
@@ -218,6 +392,7 @@ def wczytaj_ustawienia_ui():
         "prog": DOMYSLNY_PROG,
         "uzyj_side": DOMYSLNY_SIDE,
         "scalaj_przerwy": DOMYSLNE_SCALANIE_PRZERW,
+        "skroty": dict(DOMYSLNE_SKROTY),
     }
     if not os.path.isfile(PLIK_USTAWIEN_UI):
         return domyslne
@@ -242,6 +417,24 @@ def wczytaj_ustawienia_ui():
             domyslne["uzyj_side"] = dane["uzyj_side"]
         if isinstance(dane.get("scalaj_przerwy"), bool):
             domyslne["scalaj_przerwy"] = dane["scalaj_przerwy"]
+        zapisane_skroty = dane.get("skroty")
+        if isinstance(zapisane_skroty, dict):
+            wynik_skrotow = dict(DOMYSLNE_SKROTY)
+            uzyte = set()
+            for klucz in DOMYSLNE_SKROTY:
+                if klucz not in zapisane_skroty or not isinstance(zapisane_skroty[klucz], str):
+                    if wynik_skrotow[klucz]:
+                        uzyte.add(normalizuj_skrot(wynik_skrotow[klucz]))
+                    continue
+                kandydat = normalizuj_skrot(zapisane_skroty[klucz])
+                if not kandydat:
+                    wynik_skrotow[klucz] = ""
+                    continue
+                poprawny, _ = waliduj_skrot(klucz, kandydat, {k: v for k, v in wynik_skrotow.items() if k != klucz and normalizuj_skrot(v) in uzyte})
+                if poprawny and kandydat not in uzyte:
+                    wynik_skrotow[klucz] = kandydat
+                    uzyte.add(kandydat)
+            domyslne["skroty"] = wynik_skrotow
     except Exception:
         pass
     return domyslne
@@ -552,6 +745,61 @@ def ustal_date_pliku(zrodlo_info):
             return z_zipa, "zip"
     czas_modyfikacji = os.path.getmtime(zrodlo_info["sciezka"])
     return datetime.fromtimestamp(czas_modyfikacji).strftime("%Y.%m.%d"), "mtime"
+
+
+def wykryj_date_z_pliku_bez_rozpakowywania(sciezka):
+    """Szybko wyznacza datę dla podglądu nazwy pliku (także zaglądając do nagłówków ZIP bez wypakowywania)."""
+    if not sciezka or not os.path.isfile(sciezka):
+        return None, None
+
+    nazwa_bazowa = os.path.basename(sciezka)
+    if sciezka.lower().endswith(".zip"):
+        try:
+            with zipfile.ZipFile(sciezka, "r") as zf:
+                wpisy = sorted(
+                    (info for info in zf.infolist() if _czy_wpis_audio_w_zip(info)),
+                    key=lambda info: info.filename.replace("\\", "/"),
+                )
+            if wpisy:
+                pierwszy = wpisy[0]
+                nazwa_wew = os.path.basename(pierwszy.filename.replace("\\", "/"))
+                z_wew = wykryj_date_z_nazwy(pierwszy.filename)
+                if z_wew:
+                    return z_wew, f"data z nazwy pliku w ZIP ({nazwa_wew})"
+                z_zipa = wykryj_date_z_nazwy(nazwa_bazowa)
+                if z_zipa:
+                    return z_zipa, f"data z nazwy archiwum ({nazwa_bazowa})"
+                try:
+                    return (
+                        datetime(*pierwszy.date_time).strftime("%Y.%m.%d"),
+                        f"data modyfikacji pliku w ZIP ({nazwa_wew})",
+                    )
+                except ValueError:
+                    pass
+        except (zipfile.BadZipFile, OSError):
+            pass
+
+        z_zipa = wykryj_date_z_nazwy(nazwa_bazowa)
+        if z_zipa:
+            return z_zipa, f"data z nazwy archiwum ({nazwa_bazowa})"
+        try:
+            return (
+                datetime.fromtimestamp(os.path.getmtime(sciezka)).strftime("%Y.%m.%d"),
+                f"data modyfikacji archiwum ({nazwa_bazowa})",
+            )
+        except OSError:
+            return None, None
+
+    z_nazwy = wykryj_date_z_nazwy(nazwa_bazowa)
+    if z_nazwy:
+        return z_nazwy, f"data z nazwy pliku ({nazwa_bazowa})"
+    try:
+        return (
+            datetime.fromtimestamp(os.path.getmtime(sciezka)).strftime("%Y.%m.%d"),
+            f"data modyfikacji pliku ({nazwa_bazowa})",
+        )
+    except OSError:
+        return None, None
 
 
 def znajdz_reapera():
