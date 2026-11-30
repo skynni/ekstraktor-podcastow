@@ -5,6 +5,15 @@ import subprocess
 import multiprocessing
 from datetime import datetime
 
+from aktualizator import (
+    NAZWA_FOLDERU_STAGING,
+    czy_katalog_zapisywalny,
+    obsluz_argumenty_aktualizacji,
+    pobierz_katalog_pobrane,
+)
+
+obsluz_argumenty_aktualizacji(sys.argv)
+
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
@@ -101,10 +110,12 @@ from ui_widgets import (
     KartaSkrotowKlawiszowych,
     KartaZUpuszczaniem,
     OknoEdycjiPozycjiKolejkiDialog,
+    OknoGotowejAktualizacjiDialog,
     OknoParametrowDialog,
     OknoZakonczeniaDialog,
     PrzelacznikSegmentowy,
     UstawieniaZaawansowaneCard,
+    WatekPobieraniaAktualizacji,
     WatekPrzetwarzania,
     WatekSprawdzaniaAktualizacji,
     WyborDatyPicker,
@@ -140,6 +151,7 @@ class OknoGlowne(FluentWidget):
 
     def __init__(self):
         self.dymek_postepu = None
+        self._dymek_aktualizacji = None
         super().__init__()
         self.setWindowTitle("Ekstraktor podcastów")
         self._sciezka_ikony = znajdz_ikone_aplikacji()
@@ -156,7 +168,11 @@ class OknoGlowne(FluentWidget):
         self.silnik = SilnikAudio()
         self.watek_roboczy = None
         self.watek_aktualizacji = None
+        self.watek_pobierania_aktualizacji = None
         self._info_aktualizacji = None
+        self._gotowa_aktualizacja = None
+        self._baner_aktualizacji = None
+        self._pobieranie_aktualizacji_aktywne = False
         self.przetwarzanie_aktywne = False
         self._przerywanie_w_toku = False
         self._synchronizacja_ustawien = False
@@ -337,10 +353,12 @@ class OknoGlowne(FluentWidget):
             parent=self,
         )
 
-    # --- Sprawdzanie dostępności nowej wersji na GitHubie (w tle, bez pobierania) ---
+    # --- Sprawdzanie i pobieranie aktualizacji z GitHuba ---
 
     def sprawdz_aktualizacje(self, reczne=False):
         if self.watek_aktualizacji is not None and self.watek_aktualizacji.isRunning():
+            return
+        if self._pobieranie_aktualizacji_aktywne:
             return
         if reczne and hasattr(self, "btn_sprawdz_aktualizacje"):
             self.btn_sprawdz_aktualizacje.setEnabled(False)
@@ -357,28 +375,97 @@ class OknoGlowne(FluentWidget):
         if watek is not None:
             watek.deleteLater()
 
+    def _wyczysc_watek_pobierania_aktualizacji(self):
+        watek = self.watek_pobierania_aktualizacji
+        self.watek_pobierania_aktualizacji = None
+        if watek is not None:
+            watek.deleteLater()
+
     def _otworz_strone_aktualizacji(self):
         info = self._info_aktualizacji or {}
         url = info.get("url_pobrania")
         if url:
             otworz_url(url)
 
-    def _pokaz_powiadomienie_aktualizacji(self, nowa_wersja, url_pobrania):
+    def _zamknij_baner_aktualizacji(self):
+        if self._baner_aktualizacji is not None:
+            try:
+                self._baner_aktualizacji.close()
+            except RuntimeError:
+                pass
+            self._baner_aktualizacji = None
+
+    def _odswiez_przycisk_aktualizacji(self):
+        if not hasattr(self, "btn_pobierz_aktualizacje"):
+            return
+        info = self._info_aktualizacji
+        if not info or not info.get("dostepna") or not info.get("nowa_wersja"):
+            self.btn_pobierz_aktualizacje.hide()
+            return
+
+        nowa = info["nowa_wersja"]
+        gotowa = self._gotowa_aktualizacja
+        if (
+            gotowa
+            and gotowa.get("nowa_wersja") == nowa
+            and os.path.isfile(gotowa.get("sciezka_exe", ""))
+        ):
+            self.btn_pobierz_aktualizacje.setEnabled(True)
+            tekst = (
+                "Przejdź do nowszej wersji aplikacji"
+                if gotowa.get("czy_in_place")
+                else "Otwórz folder nowej wersji"
+            )
+            self.btn_pobierz_aktualizacje.setText(tekst)
+            self.btn_pobierz_aktualizacje.show()
+        elif self._pobieranie_aktualizacji_aktywne:
+            self.btn_pobierz_aktualizacje.setEnabled(False)
+            self.btn_pobierz_aktualizacje.setText("Pobieranie...")
+            self.btn_pobierz_aktualizacje.show()
+        else:
+            self.btn_pobierz_aktualizacje.setEnabled(True)
+            self.btn_pobierz_aktualizacje.setText(f"Pobierz {nowa}")
+            self.btn_pobierz_aktualizacje.show()
+
+    def _pokaz_powiadomienie_aktualizacji(self, nowa_wersja):
+        self._zamknij_baner_aktualizacji()
+        info = self._info_aktualizacji or {}
+        ma_zip = bool(info.get("url_zip"))
+        tresc = (
+            f"Aktualna wersja: v{WERSJA_APLIKACJI}. Kliknij poniżej, aby pobrać i przygotować aktualizację."
+            if ma_zip
+            else f"Aktualna wersja: v{WERSJA_APLIKACJI}. Otwórz stronę wydania na GitHubie."
+        )
         bar = InfoBar(
             icon=InfoBarIcon.INFORMATION,
             title=f"Dostępna nowa wersja ({nowa_wersja})",
-            content=f"Aktualna wersja: v{WERSJA_APLIKACJI}. Pobierz wydanie z GitHuba.",
+            content=tresc,
             orient=Qt.Orientation.Vertical,
             isClosable=True,
             duration=-1,
             position=InfoBarPosition.TOP,
             parent=self,
         )
-        btn_pobierz = PrimaryPushButton(FluentIcon.DOWNLOAD, f"Pobierz {nowa_wersja}", bar)
+        gotowa = self._gotowa_aktualizacja
+        if (
+            gotowa
+            and gotowa.get("nowa_wersja") == nowa_wersja
+            and os.path.isfile(gotowa.get("sciezka_exe", ""))
+        ):
+            etykieta_btn = (
+                "Przejdź do nowszej wersji aplikacji"
+                if gotowa.get("czy_in_place")
+                else "Otwórz folder nowej wersji"
+            )
+        else:
+            etykieta_btn = f"Pobierz {nowa_wersja}"
+
+        btn_pobierz = PrimaryPushButton(FluentIcon.DOWNLOAD, etykieta_btn, bar)
         btn_pobierz.setFixedHeight(30)
-        btn_pobierz.clicked.connect(lambda: otworz_url(url_pobrania))
+        btn_pobierz.clicked.connect(self.rozpocznij_pobieranie_aktualizacji)
         bar.addWidget(btn_pobierz)
         bar.show()
+        self._baner_aktualizacji = bar
         return bar
 
     def _po_sprawdzeniu_aktualizacji(self, wynik, reczne):
@@ -397,16 +484,258 @@ class OknoGlowne(FluentWidget):
         if wynik.get("dostepna") and wynik.get("nowa_wersja"):
             self._info_aktualizacji = wynik
             nowa = wynik["nowa_wersja"]
-            url = wynik["url_pobrania"]
-            if hasattr(self, "btn_pobierz_aktualizacje"):
-                self.btn_pobierz_aktualizacje.setText(f"Pobierz {nowa}")
-                self.btn_pobierz_aktualizacje.show()
-            self._pokaz_powiadomienie_aktualizacji(nowa, url)
+            self._odswiez_przycisk_aktualizacji()
+            self._pokaz_powiadomienie_aktualizacji(nowa)
         elif reczne:
             self._pokaz_sukces(
                 "Aplikacja jest aktualna",
                 f"Korzystasz z najnowszej wersji (v{WERSJA_APLIKACJI}).",
             )
+
+    def rozpocznij_pobieranie_aktualizacji(self):
+        info = self._info_aktualizacji or {}
+        nowa = info.get("nowa_wersja")
+        if not nowa:
+            return
+
+        gotowa = self._gotowa_aktualizacja
+        if (
+            gotowa
+            and gotowa.get("nowa_wersja") == nowa
+            and os.path.isfile(gotowa.get("sciezka_exe", ""))
+        ):
+            self._zamknij_baner_aktualizacji()
+            self._pokaz_okno_gotowej_aktualizacji(gotowa)
+            return
+
+        if self._pobieranie_aktualizacji_aktywne:
+            return
+
+        if self.przetwarzanie_aktywne:
+            self._pokaz_ostrzezenie(
+                "Analiza w toku",
+                "Poczekaj na zakończenie bieżącej analizy przed pobraniem aktualizacji.",
+            )
+            return
+
+        url_zip = info.get("url_zip")
+        if not url_zip:
+            self._otworz_strone_aktualizacji()
+            return
+
+        bezpieczna_nazwa = (
+            "".join(c if (c.isalnum() or c in "._-") else "_" for c in nowa).strip("_") or "nowa"
+        )
+        czy_in_place = bool(getattr(sys, "frozen", False)) and czy_katalog_zapisywalny(
+            KATALOG_SKRYPTU
+        )
+        if czy_in_place:
+            katalog_docelowy = os.path.join(KATALOG_SKRYPTU, NAZWA_FOLDERU_STAGING)
+        else:
+            katalog_docelowy = os.path.join(
+                pobierz_katalog_pobrane(), f"Ekstraktor_podcastow_{bezpieczna_nazwa}"
+            )
+
+        self._zamknij_baner_aktualizacji()
+        self._pobieranie_aktualizacji_aktywne = True
+        self._odswiez_przycisk_aktualizacji()
+        if hasattr(self, "btn_sprawdz_aktualizacje"):
+            self.btn_sprawdz_aktualizacje.setEnabled(False)
+
+        if self._dymek_aktualizacji is not None:
+            try:
+                self._dymek_aktualizacji.close()
+            except RuntimeError:
+                pass
+            self._dymek_aktualizacji = None
+
+        self._dymek_aktualizacji = DymekPostepuAnalizy(
+            f"Pobieranie {nowa}...", "Łączenie z GitHubem...", self
+        )
+        self._dymek_aktualizacji.closedSignal.connect(self._przy_zamknieciu_dymka_aktualizacji)
+        self._dymek_aktualizacji.show()
+        self._dymek_aktualizacji.raise_()
+
+        parametry = {
+            "url_zip": url_zip,
+            "nazwa_zip": info.get("nazwa_zip"),
+            "url_sha256": info.get("url_sha256"),
+            "katalog_docelowy": katalog_docelowy,
+            "czy_in_place": czy_in_place,
+            "rozmiar_oczekiwany": info.get("rozmiar_zip"),
+        }
+        self.watek_pobierania_aktualizacji = WatekPobieraniaAktualizacji(parametry, parent=self)
+        self.watek_pobierania_aktualizacji.postep_signal.connect(
+            self._aktualizuj_postep_aktualizacji
+        )
+        self.watek_pobierania_aktualizacji.status_signal.connect(
+            self._ustaw_status_aktualizacji
+        )
+        self.watek_pobierania_aktualizacji.zakonczono_signal.connect(
+            self._po_pobraniu_aktualizacji
+        )
+        self.watek_pobierania_aktualizacji.przerwano_signal.connect(
+            self._po_przerwaniu_aktualizacji
+        )
+        self.watek_pobierania_aktualizacji.blad_signal.connect(self._po_bledzie_aktualizacji)
+        self.watek_pobierania_aktualizacji.finished.connect(
+            self._wyczysc_watek_pobierania_aktualizacji
+        )
+        self.watek_pobierania_aktualizacji.start()
+
+    def _przy_zamknieciu_dymka_aktualizacji(self):
+        self._dymek_aktualizacji = None
+        if self._pobieranie_aktualizacji_aktywne:
+            self._przerwij_pobieranie_aktualizacji()
+
+    def _przerwij_pobieranie_aktualizacji(self):
+        if self.watek_pobierania_aktualizacji is not None:
+            self.watek_pobierania_aktualizacji.przerwij()
+
+    def _aktualizuj_postep_aktualizacji(self, pobrane_kb, calkowite_kb):
+        if self._dymek_aktualizacji is None:
+            return
+        nowa = (self._info_aktualizacji or {}).get("nowa_wersja") or ""
+        pobrane_mb = pobrane_kb / 1024.0
+        try:
+            if calkowite_kb > 0:
+                procent = min(100, max(0, int(round(100 * pobrane_kb / calkowite_kb))))
+                calk_mb = calkowite_kb / 1024.0
+                self._dymek_aktualizacji.ustaw_tytul(f"Pobieranie {nowa} ({procent}%)...")
+                self._dymek_aktualizacji.ustaw_tresc(f"{pobrane_mb:.1f} / {calk_mb:.1f} MB")
+            else:
+                self._dymek_aktualizacji.ustaw_tytul(f"Pobieranie {nowa}...")
+                self._dymek_aktualizacji.ustaw_tresc(f"Pobrano {pobrane_mb:.1f} MB")
+        except RuntimeError:
+            self._dymek_aktualizacji = None
+
+    def _ustaw_status_aktualizacji(self, tekst):
+        if self._dymek_aktualizacji is not None:
+            try:
+                self._dymek_aktualizacji.ustaw_tresc(tekst)
+            except RuntimeError:
+                self._dymek_aktualizacji = None
+
+    def _po_pobraniu_aktualizacji(self, wynik):
+        self._pobieranie_aktualizacji_aktywne = False
+        nowa = (self._info_aktualizacji or {}).get("nowa_wersja") or "nowa wersja"
+        wynik["nowa_wersja"] = nowa
+        self._gotowa_aktualizacja = wynik
+
+        if hasattr(self, "btn_sprawdz_aktualizacje"):
+            self.btn_sprawdz_aktualizacje.setEnabled(True)
+        self._odswiez_przycisk_aktualizacji()
+
+        if self._dymek_aktualizacji is not None:
+            try:
+                self._dymek_aktualizacji.zakoncz_sukcesem(
+                    f"Pobrano {nowa}",
+                    "Nowa wersja jest gotowa do uruchomienia.",
+                )
+            except RuntimeError:
+                pass
+            self._dymek_aktualizacji = None
+
+        QApplication.alert(self, 0)
+        self._pokaz_okno_gotowej_aktualizacji(wynik)
+
+    def _pokaz_okno_gotowej_aktualizacji(self, wynik):
+        nowa = wynik.get("nowa_wersja") or ""
+        dialog = OknoGotowejAktualizacjiDialog(nowa, wynik, parent=self)
+        if dialog.exec():
+            if wynik.get("czy_in_place"):
+                self._przejdz_do_nowszej_wersji(wynik)
+            else:
+                try:
+                    otworz_folder(wynik["katalog_nowej_wersji"])
+                except Exception as e:
+                    self._pokaz_blad_toast("Nie można otworzyć folderu", str(e))
+
+    def _przejdz_do_nowszej_wersji(self, wynik):
+        if self.przetwarzanie_aktywne:
+            self._pokaz_ostrzezenie(
+                "Analiza w toku",
+                "Poczekaj na zakończenie bieżącej analizy przed przejściem do nowej wersji.",
+            )
+            return
+
+        sciezka_exe = wynik.get("sciezka_exe")
+        katalog_staging = wynik.get("katalog_nowej_wersji")
+        try:
+            if not sciezka_exe or not os.path.isfile(sciezka_exe):
+                raise FileNotFoundError(f"Nie znaleziono pliku: {sciezka_exe}")
+            subprocess.Popen(
+                [
+                    sciezka_exe,
+                    "--zastosuj-aktualizacje",
+                    KATALOG_SKRYPTU,
+                    "--czekaj-pid",
+                    str(os.getpid()),
+                ],
+                cwd=katalog_staging,
+            )
+        except Exception as e:
+            if katalog_staging and os.path.isdir(katalog_staging):
+                try:
+                    otworz_folder(katalog_staging)
+                except Exception:
+                    pass
+            self._pokaz_blad_okno(
+                "Wymagane ręczne dokończenie aktualizacji",
+                "System Windows lub program antywirusowy zablokował automatyczne uruchomienie nowej wersji.\n\n"
+                f"Otwarto folder '{NAZWA_FOLDERU_STAGING}'. Aby dokończyć aktualizację:\n"
+                "1. Zamknij ten program.\n"
+                f"2. Przenieś całą zawartość folderu '{NAZWA_FOLDERU_STAGING}' do głównego folderu aplikacji.\n"
+                "3. Wybierz 'Zastąp pliki w miejscu docelowym'.\n\n"
+                "Twoje ustawienia, bedy, nagrania i wyniki pozostaną nienaruszone.\n\n"
+                f"Szczegóły: {e}",
+            )
+            return
+
+        QApplication.quit()
+
+    def _po_przerwaniu_aktualizacji(self):
+        self._pobieranie_aktualizacji_aktywne = False
+        if hasattr(self, "btn_sprawdz_aktualizacje"):
+            self.btn_sprawdz_aktualizacje.setEnabled(True)
+        self._odswiez_przycisk_aktualizacji()
+
+        if self._dymek_aktualizacji is not None:
+            try:
+                self._dymek_aktualizacji.zakoncz_przerwaniem(
+                    "Pobieranie przerwane",
+                    "Pobieranie aktualizacji zostało anulowane.",
+                )
+            except RuntimeError:
+                pass
+            self._dymek_aktualizacji = None
+        else:
+            self._pokaz_info("Pobieranie przerwane", "Pobieranie aktualizacji zostało anulowane.")
+
+    def _po_bledzie_aktualizacji(self, komunikat):
+        self._pobieranie_aktualizacji_aktywne = False
+        if hasattr(self, "btn_sprawdz_aktualizacje"):
+            self.btn_sprawdz_aktualizacje.setEnabled(True)
+        self._odswiez_przycisk_aktualizacji()
+
+        krotki = komunikat.splitlines()[0] if komunikat else "Nie udało się pobrać aktualizacji."
+        if self._dymek_aktualizacji is not None:
+            try:
+                self._dymek_aktualizacji.zakoncz_przerwaniem("Błąd pobierania", krotki)
+            except RuntimeError:
+                pass
+            self._dymek_aktualizacji = None
+
+        okno = MessageBox(
+            "Błąd pobierania aktualizacji",
+            f"Nie udało się pobrać lub zweryfikować nowej wersji:\n\n{komunikat}\n\n"
+            "Możesz spróbować ponownie później albo pobrać paczkę bezpośrednio ze strony GitHuba.",
+            self,
+        )
+        okno.yesButton.setText("Otwórz GitHub")
+        okno.cancelButton.setText("Zamknij")
+        if okno.exec():
+            self._otworz_strone_aktualizacji()
 
     def _wycentruj_na_ekranie(self):
         ekran = QApplication.primaryScreen()
@@ -719,12 +1048,13 @@ class OknoGlowne(FluentWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        dymek = getattr(self, "dymek_postepu", None)
-        if dymek is not None:
-            try:
-                dymek.dopasuj_rozmiar_i_pozycje()
-            except RuntimeError:
-                self.dymek_postepu = None
+        for attr in ("dymek_postepu", "_dymek_aktualizacji"):
+            dymek = getattr(self, attr, None)
+            if dymek is not None:
+                try:
+                    dymek.dopasuj_rozmiar_i_pozycje()
+                except RuntimeError:
+                    setattr(self, attr, None)
 
     def _ustaw_tryb_kolejki(self, czy_kolejka):
         if self.przetwarzanie_aktywne:
@@ -1430,7 +1760,7 @@ class OknoGlowne(FluentWidget):
         self.btn_pobierz_aktualizacje = PrimaryPushButton(
             FluentIcon.DOWNLOAD, "Pobierz nową wersję", karta_o_prog
         )
-        self.btn_pobierz_aktualizacje.clicked.connect(self._otworz_strone_aktualizacji)
+        self.btn_pobierz_aktualizacje.clicked.connect(self.rozpocznij_pobieranie_aktualizacji)
         self.btn_pobierz_aktualizacje.hide()
         wiersz_akt_app.addWidget(self.btn_pobierz_aktualizacje)
 
@@ -2895,6 +3225,25 @@ class OknoGlowne(FluentWidget):
                 event.ignore()
                 return
             self._zatrzymaj_watek_przy_zamknieciu()
+        if self._pobieranie_aktualizacji_aktywne:
+            zgoda = self._zapytaj_tak_nie(
+                "Pobieranie aktualizacji w toku",
+                "Trwa pobieranie nowej wersji aplikacji. Zamknięcie programu przerwie pobieranie.\n"
+                "Czy na pewno chcesz zamknąć aplikację?",
+                tekst_tak="Zamknij",
+                tekst_nie="Zostań",
+            )
+            if not zgoda:
+                event.ignore()
+                return
+        if self.watek_pobierania_aktualizacji is not None:
+            self.watek_pobierania_aktualizacji.blockSignals(True)
+            self.watek_pobierania_aktualizacji.przerwij()
+            if self.watek_pobierania_aktualizacji.isRunning():
+                self.watek_pobierania_aktualizacji.wait(1500)
+                if self.watek_pobierania_aktualizacji.isRunning():
+                    self.watek_pobierania_aktualizacji.setParent(None)
+            self.watek_pobierania_aktualizacji = None
         if self.watek_aktualizacji is not None:
             self.watek_aktualizacji.blockSignals(True)
             if self.watek_aktualizacji.isRunning():

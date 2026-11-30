@@ -21,6 +21,8 @@ ustawienia_ui.json
 build/
 dist/
 release/
+_update_staging/
+*.zip.part
 *.spec
 *.exe
 *_portable*.zip

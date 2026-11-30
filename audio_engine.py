@@ -7,12 +7,15 @@ import time
 import uuid
 import shutil
 import zipfile
+import hashlib
 import tempfile
 import subprocess
 import webbrowser
 import urllib.error
 import urllib.request
 from datetime import datetime
+
+from aktualizator import ELEMENTY_UZYTKOWNIKA, NAZWA_EXE_APLIKACJI
 
 # Zabezpieczenie strumieni przed brakiem konsoli w trybie portable (--windowed)
 if sys.stdout is None:
@@ -38,7 +41,7 @@ from inaSpeechSegmenter import Segmenter
 from pydub import AudioSegment
 
 # Domyślne bedy: nazwa -> {"plik": nazwa_lub_sciezka, "sufiks": sufiks, "domyslne": True}
-WERSJA_APLIKACJI = "2.0.1"
+WERSJA_APLIKACJI = "2.1.0"
 GITHUB_REPO = "skynni/ekstraktor-podcastow"
 URL_GITHUB_RELEASES = f"https://github.com/{GITHUB_REPO}/releases"
 URL_GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -766,13 +769,48 @@ def _pobierz_json_github(url, timeout=5.0):
     return json.loads(dane)
 
 
+def _wybierz_zasoby_wydania(dane):
+    """Wyciąga z odpowiedzi GitHub Release linki do archiwum portable ZIP oraz SHA256SUMS.txt."""
+    url_zip = None
+    nazwa_zip = None
+    rozmiar_zip = None
+    url_sha256 = None
+
+    zasoby = dane.get("assets") if isinstance(dane, dict) else None
+    if not isinstance(zasoby, list):
+        return url_zip, nazwa_zip, rozmiar_zip, url_sha256
+
+    for zasob in zasoby:
+        if not isinstance(zasob, dict):
+            continue
+        nazwa = (zasob.get("name") or "").strip()
+        url = (zasob.get("browser_download_url") or "").strip()
+        if not nazwa or not url:
+            continue
+        low = nazwa.lower()
+        if low.endswith(".zip"):
+            if url_zip is None or "portable" in low:
+                url_zip = url
+                nazwa_zip = nazwa
+                rozmiar = zasob.get("size")
+                rozmiar_zip = int(rozmiar) if isinstance(rozmiar, int) and rozmiar > 0 else None
+        elif low == "sha256sums.txt" or ("sha256" in low and low.endswith(".txt")):
+            url_sha256 = url
+
+    return url_zip, nazwa_zip, rozmiar_zip, url_sha256
+
+
 def sprawdz_aktualizacje_github(aktualna_wersja=WERSJA_APLIKACJI, timeout=5.0):
-    """Sprawdza w tle na GitHubie, czy istnieje nowszy tag/wydanie. Niczego nie pobiera ani nie nadpisuje."""
+    """Sprawdza w tle na GitHubie, czy istnieje nowszy tag/wydanie oraz zasoby portable."""
     wynik = {
         "dostepna": False,
         "aktualna_wersja": aktualna_wersja,
         "nowa_wersja": None,
         "url_pobrania": URL_GITHUB_RELEASES,
+        "url_zip": None,
+        "nazwa_zip": None,
+        "rozmiar_zip": None,
+        "url_sha256": None,
         "blad": None,
     }
     try:
@@ -781,8 +819,13 @@ def sprawdz_aktualizacje_github(aktualna_wersja=WERSJA_APLIKACJI, timeout=5.0):
             tag = (dane.get("tag_name") or "").strip() if isinstance(dane, dict) else ""
             if tag:
                 url = dane.get("html_url") or f"{URL_GITHUB_RELEASES}/tag/{tag}"
+                url_zip, nazwa_zip, rozmiar_zip, url_sha256 = _wybierz_zasoby_wydania(dane)
                 wynik["nowa_wersja"] = tag
                 wynik["url_pobrania"] = url
+                wynik["url_zip"] = url_zip
+                wynik["nazwa_zip"] = nazwa_zip
+                wynik["rozmiar_zip"] = rozmiar_zip
+                wynik["url_sha256"] = url_sha256
                 wynik["dostepna"] = czy_nowsza_wersja(tag, aktualna_wersja)
                 return wynik
         except urllib.error.HTTPError as e:
@@ -808,6 +851,193 @@ def sprawdz_aktualizacje_github(aktualna_wersja=WERSJA_APLIKACJI, timeout=5.0):
     except Exception as e:
         wynik["blad"] = str(e)
         return wynik
+
+
+_WZORZEC_SHA256 = re.compile(r"\b([0-9a-fA-F]{64})\b")
+
+
+def parsuj_sha256sums(tresc, nazwa_pliku=None):
+    """Wyciąga 64-znakową sumę SHA-256 dla wskazanego pliku z treści SHA256SUMS.txt."""
+    if not tresc:
+        return None
+    pierwszy_hash = None
+    cel = os.path.basename(nazwa_pliku).lower() if nazwa_pliku else None
+    for linia in tresc.splitlines():
+        dopas = _WZORZEC_SHA256.search(linia)
+        if not dopas:
+            continue
+        suma = dopas.group(1).lower()
+        if pierwszy_hash is None:
+            pierwszy_hash = suma
+        if cel and cel in linia.lower():
+            return suma
+    return pierwszy_hash
+
+
+def _wykryj_wspolny_prefiks_zip(wpisy):
+    """Wykrywa pojedynczy folder nadrzędny w archiwum ZIP (np. 'Ekstraktor_podcastow/')."""
+    korzenie = set()
+    for info in wpisy:
+        sc = info.filename.replace("\\", "/").strip("/")
+        if not sc:
+            continue
+        korzenie.add(sc.split("/", 1)[0])
+    if len(korzenie) == 1:
+        jedyny = next(iter(korzenie))
+        if jedyny in (".", "..") or ":" in jedyny:
+            return ""
+        if any("/" in info.filename.replace("\\", "/").strip("/") for info in wpisy):
+            return jedyny + "/"
+    return ""
+
+
+def _rozpakuj_paczke_aktualizacji(sciezka_zip, katalog_docelowy, pomin_dane_uzytkownika=True, czy_przerwano_fn=None):
+    """Bezpiecznie rozpakowuje archiwum portable ZIP z ochroną zip-slip i pominięciem danych użytkownika."""
+    if os.path.isdir(katalog_docelowy):
+        shutil.rmtree(katalog_docelowy)
+    os.makedirs(katalog_docelowy, exist_ok=True)
+    docelowy_abs = os.path.abspath(katalog_docelowy)
+
+    with zipfile.ZipFile(sciezka_zip, "r") as zf:
+        wpisy = zf.infolist()
+        if not wpisy:
+            raise ValueError("Pobrane archiwum aktualizacji jest puste.")
+        prefiks = _wykryj_wspolny_prefiks_zip(wpisy)
+
+        for info in wpisy:
+            if czy_przerwano_fn is not None and czy_przerwano_fn():
+                raise AnalizaPrzerwana("Przerwano rozpakowywanie aktualizacji.")
+
+            oryg = info.filename.replace("\\", "/")
+            if oryg.startswith("/") or any(c == ".." or ":" in c for c in oryg.split("/")):
+                raise ValueError(f"Niebezpieczna ścieżka w archiwum: {info.filename}")
+
+            rel = oryg
+            if prefiks and rel.startswith(prefiks):
+                rel = rel[len(prefiks):]
+            rel = rel.lstrip("/")
+            if not rel:
+                continue
+
+            czesci = [c for c in rel.split("/") if c and c != "."]
+            if not czesci:
+                continue
+
+            if pomin_dane_uzytkownika and czesci[0] in ELEMENTY_UZYTKOWNIKA:
+                continue
+
+            cel = os.path.abspath(os.path.join(docelowy_abs, *czesci))
+            if os.path.commonpath([docelowy_abs, cel]) != docelowy_abs:
+                raise ValueError(f"Ścieżka poza katalogiem docelowym: {info.filename}")
+
+            if info.is_dir():
+                os.makedirs(cel, exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(cel), exist_ok=True)
+                with zf.open(info, "r") as src, open(cel, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+
+
+def pobierz_i_rozpakuj_aktualizacje(
+    url_zip,
+    nazwa_zip,
+    url_sha256,
+    katalog_docelowy,
+    czy_in_place=True,
+    rozmiar_oczekiwany=None,
+    postep_fn=None,
+    status_fn=None,
+    czy_przerwano_fn=None,
+    timeout=30.0,
+):
+    """Pobiera archiwum aktualizacji z GitHuba, weryfikuje SHA-256 i rozpakowuje do katalogu docelowego."""
+    if not isinstance(url_zip, str) or not url_zip.startswith("https://"):
+        raise ValueError("Nieprawidłowy adres URL paczki aktualizacji.")
+
+    postep = postep_fn or (lambda _p, _t: None)
+    status = status_fn or (lambda _s: None)
+    przerwano = czy_przerwano_fn or (lambda: False)
+
+    katalog_nadrzedny = os.path.dirname(os.path.abspath(katalog_docelowy))
+    os.makedirs(katalog_nadrzedny, exist_ok=True)
+    sciezka_part = os.path.join(katalog_nadrzedny, "_update_download.zip.part")
+
+    naglowki = {"User-Agent": f"Ekstraktor-podcastow/{WERSJA_APLIKACJI}"}
+    sha256 = hashlib.sha256()
+
+    try:
+        status("Łączenie z GitHubem...")
+        req = urllib.request.Request(url_zip, headers=naglowki)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            nagl_dl = resp.headers.get("Content-Length")
+            calkowity = int(nagl_dl) if (nagl_dl and nagl_dl.isdigit()) else (rozmiar_oczekiwany or 0)
+            pobrane = 0
+            postep(0, calkowity)
+
+            with open(sciezka_part, "wb") as wyj:
+                while True:
+                    if przerwano():
+                        raise AnalizaPrzerwana("Pobieranie aktualizacji zostało przerwane.")
+                    porcja = resp.read(65536)
+                    if not porcja:
+                        break
+                    wyj.write(porcja)
+                    sha256.update(porcja)
+                    pobrane += len(porcja)
+                    postep(pobrane, calkowity)
+
+        if przerwano():
+            raise AnalizaPrzerwana("Pobieranie aktualizacji zostało przerwane.")
+
+        zweryfikowano_sha = False
+        if url_sha256 and url_sha256.startswith("https://"):
+            status("Weryfikowanie sumy kontrolnej SHA-256...")
+            req_sha = urllib.request.Request(url_sha256, headers=naglowki)
+            with urllib.request.urlopen(req_sha, timeout=15.0) as resp_sha:
+                tresc_sha = resp_sha.read().decode("utf-8", errors="replace")
+            oczekiwany_hash = parsuj_sha256sums(tresc_sha, nazwa_zip)
+            if oczekiwany_hash:
+                obliczony_hash = sha256.hexdigest().lower()
+                if obliczony_hash != oczekiwany_hash:
+                    raise ValueError(
+                        "Suma kontrolna SHA-256 pobranego archiwum nie zgadza się z SHA256SUMS.txt.\n"
+                        "Pobrany plik został usunięty ze względów bezpieczeństwa."
+                    )
+                zweryfikowano_sha = True
+
+        status("Rozpakowywanie nowej wersji...")
+        _rozpakuj_paczke_aktualizacji(
+            sciezka_part,
+            katalog_docelowy,
+            pomin_dane_uzytkownika=czy_in_place,
+            czy_przerwano_fn=przerwano,
+        )
+
+        sciezka_exe = os.path.join(katalog_docelowy, NAZWA_EXE_APLIKACJI)
+        if not os.path.isfile(sciezka_exe):
+            raise ValueError(
+                f"W rozpakowanej paczce nie znaleziono pliku {NAZWA_EXE_APLIKACJI}."
+            )
+
+        return {
+            "katalog_nowej_wersji": os.path.abspath(katalog_docelowy),
+            "sciezka_exe": os.path.abspath(sciezka_exe),
+            "czy_in_place": bool(czy_in_place),
+            "zweryfikowano_sha256": zweryfikowano_sha,
+        }
+    except Exception:
+        if os.path.isdir(katalog_docelowy) and czy_in_place:
+            try:
+                shutil.rmtree(katalog_docelowy)
+            except OSError:
+                pass
+        raise
+    finally:
+        if os.path.isfile(sciezka_part):
+            try:
+                os.remove(sciezka_part)
+            except OSError:
+                pass
 
 
 _WZORCE_DATY_W_NAZWIE = (

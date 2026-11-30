@@ -57,6 +57,7 @@ from audio_engine import (
     formatuj_wybrane_pliki,
     normalizuj_skrot,
     odmien_pliki,
+    pobierz_i_rozpakuj_aktualizacje,
     sciezka_zapisanego_beda,
     sprawdz_aktualizacje_github,
     waliduj_pliki_wejsciowe,
@@ -1479,3 +1480,88 @@ class WatekSprawdzaniaAktualizacji(QThread):
     def run(self):
         wynik = sprawdz_aktualizacje_github()
         self.wynik_signal.emit(wynik, self._reczne)
+
+
+class WatekPobieraniaAktualizacji(QThread):
+    """Wątek pobierający paczkę portable z GitHuba, weryfikujący SHA-256 i rozpakowujący ją w tle."""
+
+    postep_signal = Signal(int, int)  # (pobrane_kb, calkowite_kb)
+    status_signal = Signal(str)
+    zakonczono_signal = Signal(dict)
+    przerwano_signal = Signal()
+    blad_signal = Signal(str)
+
+    def __init__(self, parametry, parent=None):
+        super().__init__(parent)
+        self._parametry = parametry
+        self._flaga_przerwania = threading.Event()
+        self._ostatni_kb = -1
+
+    def przerwij(self):
+        self._flaga_przerwania.set()
+
+    def czy_przerwano(self):
+        return self._flaga_przerwania.is_set()
+
+    def _emituj_postep(self, pobrane_b, calkowite_b):
+        pobrane_kb = int(pobrane_b // 1024)
+        calkowite_kb = int(calkowite_b // 1024) if calkowite_b else 0
+        # Ogranicz częstotliwość sygnałów UI (co min. 128 KB lub na starcie/końcu)
+        if pobrane_kb == 0 or pobrane_kb >= calkowite_kb or (pobrane_kb - self._ostatni_kb) >= 128:
+            self._ostatni_kb = pobrane_kb
+            self.postep_signal.emit(pobrane_kb, calkowite_kb)
+
+    def run(self):
+        try:
+            wynik = pobierz_i_rozpakuj_aktualizacje(
+                **self._parametry,
+                postep_fn=self._emituj_postep,
+                status_fn=self.status_signal.emit,
+                czy_przerwano_fn=self.czy_przerwano,
+            )
+            self.zakonczono_signal.emit(wynik)
+        except AnalizaPrzerwana:
+            self.przerwano_signal.emit()
+        except Exception as e:
+            self.blad_signal.emit(str(e))
+
+
+class OknoGotowejAktualizacjiDialog(MessageBoxBase):
+    """Okno z przyciskiem 'Przejdź do nowszej wersji aplikacji' po pobraniu i rozpakowaniu paczki."""
+
+    def __init__(self, nowa_wersja, wynik_pobrania, parent=None):
+        super().__init__(parent)
+        self.widget.setMinimumWidth(500)
+        self.widget.setMaximumWidth(580)
+
+        czy_in_place = bool(wynik_pobrania.get("czy_in_place"))
+        zweryfikowano = bool(wynik_pobrania.get("zweryfikowano_sha256"))
+        katalog = wynik_pobrania.get("katalog_nowej_wersji", "")
+        info_sha = " i zweryfikowana (SHA-256)" if zweryfikowano else ""
+
+        if czy_in_place:
+            tytul = SubtitleLabel(f"Wersja {nowa_wersja} jest gotowa", self)
+            opis = BodyLabel(
+                f"Nowa wersja została pobrana{info_sha} i rozpakowana.\n\n"
+                "Kliknięcie poniższego przycisku zamknie obecny program, usunie stare pliki "
+                "aplikacji, podmieni je na nową wersję w tym samym folderze i uruchomi ją "
+                "automatycznie. Twoje ustawienia, bedy, nagrania i wyniki zostaną zachowane.",
+                self,
+            )
+            self.yesButton.setText("Przejdź do nowszej wersji aplikacji")
+            self.cancelButton.setText("Później")
+        else:
+            tytul = SubtitleLabel(f"Pobrano wersję {nowa_wersja}", self)
+            opis = BodyLabel(
+                f"Nowa wersja została pobrana{info_sha} i rozpakowana do folderu:\n"
+                f"{katalog}\n\n"
+                "W trybie źródłowym lub w folderze bez praw zapisu obecny katalog nie jest "
+                "automatycznie podmieniany.",
+                self,
+            )
+            self.yesButton.setText("Otwórz folder nowej wersji")
+            self.cancelButton.setText("Zamknij")
+
+        opis.setWordWrap(True)
+        self.viewLayout.addWidget(tytul)
+        self.viewLayout.addWidget(opis)
