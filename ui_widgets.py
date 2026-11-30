@@ -58,6 +58,7 @@ from audio_engine import (
     normalizuj_skrot,
     odmien_pliki,
     sciezka_zapisanego_beda,
+    sprawdz_aktualizacje_github,
     waliduj_pliki_wejsciowe,
     waliduj_sufiks,
 )
@@ -1464,3 +1465,17 @@ class WatekPrzetwarzania(QThread):
         except Exception as e:
             self.log_signal.emit(f"\nBŁĄD: {e}")
             self.blad_signal.emit(str(e))
+
+
+class WatekSprawdzaniaAktualizacji(QThread):
+    """Lekki wątek sprawdzający w tle na GitHubie dostępność nowszej wersji aplikacji."""
+
+    wynik_signal = Signal(dict, bool)
+
+    def __init__(self, reczne=False, parent=None):
+        super().__init__(parent)
+        self._reczne = bool(reczne)
+
+    def run(self):
+        wynik = sprawdz_aktualizacje_github()
+        self.wynik_signal.emit(wynik, self._reczne)

@@ -29,6 +29,7 @@ from qfluentwidgets import (
     FluentIcon,
     FluentWidget,
     InfoBar,
+    InfoBarIcon,
     InfoBarPosition,
     LineEdit,
     MessageBox,
@@ -79,6 +80,7 @@ from audio_engine import (
     odmien_pliki,
     otworz_folder,
     otworz_plik,
+    otworz_url,
     sciezka_zapisanego_beda,
     unikalna_sciezka_wyjsciowa,
     utworz_projekt_reaper,
@@ -104,6 +106,7 @@ from ui_widgets import (
     PrzelacznikSegmentowy,
     UstawieniaZaawansowaneCard,
     WatekPrzetwarzania,
+    WatekSprawdzaniaAktualizacji,
     WyborDatyPicker,
     wydobadz_upuszczone_sciezki,
 )
@@ -152,6 +155,8 @@ class OknoGlowne(FluentWidget):
 
         self.silnik = SilnikAudio()
         self.watek_roboczy = None
+        self.watek_aktualizacji = None
+        self._info_aktualizacji = None
         self.przetwarzanie_aktywne = False
         self._przerywanie_w_toku = False
         self._synchronizacja_ustawien = False
@@ -217,6 +222,8 @@ class OknoGlowne(FluentWidget):
                 "OSTRZEŻENIE: Nie wykryto programu FFmpeg (w folderze bin/ ani w systemowym PATH)."
             )
             QTimer.singleShot(350, self._pokaz_ostrzezenie_ffmpeg)
+
+        QTimer.singleShot(1500, lambda: self.sprawdz_aktualizacje(reczne=False))
 
     def _zastosuj_skroty_klawiszowe(self):
         for skrot in self._obiekty_skrotow:
@@ -329,6 +336,77 @@ class OknoGlowne(FluentWidget):
             duration=8000,
             parent=self,
         )
+
+    # --- Sprawdzanie dostępności nowej wersji na GitHubie (w tle, bez pobierania) ---
+
+    def sprawdz_aktualizacje(self, reczne=False):
+        if self.watek_aktualizacji is not None and self.watek_aktualizacji.isRunning():
+            return
+        if reczne and hasattr(self, "btn_sprawdz_aktualizacje"):
+            self.btn_sprawdz_aktualizacje.setEnabled(False)
+            self.btn_sprawdz_aktualizacje.setText("Sprawdzanie...")
+
+        self.watek_aktualizacji = WatekSprawdzaniaAktualizacji(reczne=reczne, parent=self)
+        self.watek_aktualizacji.wynik_signal.connect(self._po_sprawdzeniu_aktualizacji)
+        self.watek_aktualizacji.finished.connect(self._wyczysc_watek_aktualizacji)
+        self.watek_aktualizacji.start()
+
+    def _wyczysc_watek_aktualizacji(self):
+        watek = self.watek_aktualizacji
+        self.watek_aktualizacji = None
+        if watek is not None:
+            watek.deleteLater()
+
+    def _otworz_strone_aktualizacji(self):
+        info = self._info_aktualizacji or {}
+        url = info.get("url_pobrania")
+        if url:
+            otworz_url(url)
+
+    def _pokaz_powiadomienie_aktualizacji(self, nowa_wersja, url_pobrania):
+        bar = InfoBar(
+            icon=InfoBarIcon.INFORMATION,
+            title=f"Dostępna nowa wersja ({nowa_wersja})",
+            content=f"Aktualna wersja: v{WERSJA_APLIKACJI}. Pobierz wydanie z GitHuba.",
+            orient=Qt.Orientation.Vertical,
+            isClosable=True,
+            duration=-1,
+            position=InfoBarPosition.TOP,
+            parent=self,
+        )
+        btn_pobierz = PrimaryPushButton(FluentIcon.DOWNLOAD, f"Pobierz {nowa_wersja}", bar)
+        btn_pobierz.setFixedHeight(30)
+        btn_pobierz.clicked.connect(lambda: otworz_url(url_pobrania))
+        bar.addWidget(btn_pobierz)
+        bar.show()
+        return bar
+
+    def _po_sprawdzeniu_aktualizacji(self, wynik, reczne):
+        if hasattr(self, "btn_sprawdz_aktualizacje"):
+            self.btn_sprawdz_aktualizacje.setEnabled(True)
+            self.btn_sprawdz_aktualizacje.setText("Sprawdź aktualizacje")
+
+        if wynik.get("blad"):
+            if reczne:
+                self._pokaz_ostrzezenie(
+                    "Brak połączenia z GitHubem",
+                    "Nie udało się sprawdzić dostępności aktualizacji. Spróbuj ponownie później.",
+                )
+            return
+
+        if wynik.get("dostepna") and wynik.get("nowa_wersja"):
+            self._info_aktualizacji = wynik
+            nowa = wynik["nowa_wersja"]
+            url = wynik["url_pobrania"]
+            if hasattr(self, "btn_pobierz_aktualizacje"):
+                self.btn_pobierz_aktualizacje.setText(f"Pobierz {nowa}")
+                self.btn_pobierz_aktualizacje.show()
+            self._pokaz_powiadomienie_aktualizacji(nowa, url)
+        elif reczne:
+            self._pokaz_sukces(
+                "Aplikacja jest aktualna",
+                f"Korzystasz z najnowszej wersji (v{WERSJA_APLIKACJI}).",
+            )
 
     def _wycentruj_na_ekranie(self):
         ekran = QApplication.primaryScreen()
@@ -1345,6 +1423,26 @@ class OknoGlowne(FluentWidget):
             karta_o_prog,
         )
         kol_o_prog.addWidget(lbl_tech_app)
+
+        wiersz_akt_app = QHBoxLayout()
+        wiersz_akt_app.setContentsMargins(0, 4, 0, 0)
+        wiersz_akt_app.setSpacing(8)
+        self.btn_pobierz_aktualizacje = PrimaryPushButton(
+            FluentIcon.DOWNLOAD, "Pobierz nową wersję", karta_o_prog
+        )
+        self.btn_pobierz_aktualizacje.clicked.connect(self._otworz_strone_aktualizacji)
+        self.btn_pobierz_aktualizacje.hide()
+        wiersz_akt_app.addWidget(self.btn_pobierz_aktualizacje)
+
+        self.btn_sprawdz_aktualizacje = PushButton(
+            FluentIcon.SYNC, "Sprawdź aktualizacje", karta_o_prog
+        )
+        self.btn_sprawdz_aktualizacje.clicked.connect(
+            lambda: self.sprawdz_aktualizacje(reczne=True)
+        )
+        wiersz_akt_app.addWidget(self.btn_sprawdz_aktualizacje)
+        wiersz_akt_app.addStretch(1)
+        kol_o_prog.addLayout(wiersz_akt_app)
         ukl_o_prog.addLayout(kol_o_prog, 1)
         uklad.addWidget(karta_o_prog)
 
@@ -2798,6 +2896,13 @@ class OknoGlowne(FluentWidget):
                 event.ignore()
                 return
             self._zatrzymaj_watek_przy_zamknieciu()
+        if self.watek_aktualizacji is not None:
+            self.watek_aktualizacji.blockSignals(True)
+            if self.watek_aktualizacji.isRunning():
+                self.watek_aktualizacji.wait(500)
+                if self.watek_aktualizacji.isRunning():
+                    self.watek_aktualizacji.setParent(None)
+            self.watek_aktualizacji = None
         event.accept()
 
 
