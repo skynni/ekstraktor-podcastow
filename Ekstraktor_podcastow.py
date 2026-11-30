@@ -1,10 +1,12 @@
 import os
 import sys
+import ctypes
 import subprocess
 import multiprocessing
+from datetime import datetime
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -12,6 +14,8 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
+    QLabel,
+    QSizePolicy,
     QStackedWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -41,6 +45,8 @@ from qfluentwidgets import (
     Theme,
     TitleLabel,
     ToolButton,
+    ToolTipFilter,
+    ToolTipPosition,
     TransparentToolButton,
     isDarkTheme,
     setCustomStyleSheet,
@@ -63,17 +69,22 @@ from audio_engine import (
     QT_FILTR_WEJSCIE,
     ROZSZERZENIA_WEJSCIOWE,
     SilnikAudio,
+    WERSJA_APLIKACJI,
     formatuj_wybrane_pliki,
     odmien_pliki,
     otworz_folder,
+    otworz_plik,
     sciezka_zapisanego_beda,
+    unikalna_sciezka_wyjsciowa,
     utworz_projekt_reaper,
     waliduj_pliki_wejsciowe,
     waliduj_sufiks,
     wczytaj_bedy,
     wczytaj_ustawienia_ui,
+    wykryj_date_z_nazwy,
     zapisz_bedy_do_pliku,
     zapisz_ustawienia_ui,
+    znajdz_ikone_aplikacji,
     znajdz_reapera,
 )
 from ui_widgets import (
@@ -120,6 +131,9 @@ class OknoGlowne(FluentWidget):
         self.dymek_postepu = None
         super().__init__()
         self.setWindowTitle("Ekstraktor podcastów")
+        self._sciezka_ikony = znajdz_ikone_aplikacji()
+        if self._sciezka_ikony:
+            self.setWindowIcon(QIcon(self._sciezka_ikony))
         self.resize(960, 680)
         self.setMinimumSize(820, 620)
         self.setAcceptDrops(True)
@@ -141,16 +155,24 @@ class OknoGlowne(FluentWidget):
         self.kolejka = []
         self.standard_wybrane_pliki = []
         self.kolejka_wybrane_pliki = []
-        self.ostatni_katalog = (
-            DOMYSLNY_FOLDER_WEJSCIOWY
-            if os.path.isdir(DOMYSLNY_FOLDER_WEJSCIOWY)
-            else KATALOG_SKRYPTU
-        )
 
         # Wspólny stan ustawień (wczytany z ustawienia_ui.json)
         self._folder_wyjsciowy = self.ustawienia_ui.get(
             "folder_wyjsciowy", DOMYSLNY_FOLDER_WYJSCIOWY
         )
+        self._folder_wejsciowy = self.ustawienia_ui.get(
+            "folder_wejsciowy", DOMYSLNY_FOLDER_WEJSCIOWY
+        )
+        kandydat_kat = self.ustawienia_ui.get("ostatni_katalog", self._folder_wejsciowy)
+        if kandydat_kat and os.path.isdir(kandydat_kat):
+            self.ostatni_katalog = kandydat_kat
+        elif os.path.isdir(self._folder_wejsciowy):
+            self.ostatni_katalog = self._folder_wejsciowy
+        elif os.path.isdir(DOMYSLNY_FOLDER_WEJSCIOWY):
+            self.ostatni_katalog = DOMYSLNY_FOLDER_WEJSCIOWY
+        else:
+            self.ostatni_katalog = KATALOG_SKRYPTU
+        self._ostatni_bed = self.ustawienia_ui.get("ostatni_bed", DOMYSLNY_BED)
         self._prog = self.ustawienia_ui.get("prog", DOMYSLNY_PROG)
         self._uzyj_side = self.ustawienia_ui.get("uzyj_side", DOMYSLNY_SIDE)
         self._scalaj_przerwy = self.ustawienia_ui.get(
@@ -165,8 +187,10 @@ class OknoGlowne(FluentWidget):
         self._zbuduj_strone_ustawien()
         self._zbuduj_nawigacje()
 
-        self.odswiez_liste_bedow()
+        self.odswiez_liste_bedow(zaznacz_nazwe=self._ostatni_bed)
         self._odswiez_licznik_folderu_standard()
+        self._odswiez_podglad_nazwy_std()
+        self._odswiez_podglad_nazwy_kol()
         self._wycentruj_na_ekranie()
 
         if self._blad_konfiguracji:
@@ -347,6 +371,7 @@ class OknoGlowne(FluentWidget):
 
         self.stos_start = QStackedWidget(kafelek_akcji)
         self.stos_start.setFixedHeight(38)
+        self.stos_start.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
         self.btn_start = PrimaryPushButton(FluentIcon.PLAY_SOLID, "Rozpocznij analizę", self.stos_start)
         self.btn_start.setMinimumWidth(190)
@@ -400,11 +425,30 @@ class OknoGlowne(FluentWidget):
         self.btn_wyczysc_date.hide()
         ukl_kafelek.addWidget(self.btn_wyczysc_date)
 
-        ukl_kafelek.addStretch(1)
+        self.lbl_podglad_nazwy = CaptionLabel("", kafelek_akcji)
+        self.lbl_podglad_nazwy.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        self.lbl_podglad_nazwy.installEventFilter(
+            ToolTipFilter(self.lbl_podglad_nazwy, showDelay=250, position=ToolTipPosition.TOP)
+        )
+        ukl_kafelek.addWidget(self.lbl_podglad_nazwy, 1)
+
+        self.btn_folder_wynikow = ToolButton(FluentIcon.FOLDER, kafelek_akcji)
+        self.btn_folder_wynikow.setFixedSize(38, 38)
+        self.btn_folder_wynikow.setToolTip("Otwórz folder wyników")
+        self.btn_folder_wynikow.installEventFilter(
+            ToolTipFilter(self.btn_folder_wynikow, showDelay=250, position=ToolTipPosition.TOP)
+        )
+        self.btn_folder_wynikow.clicked.connect(self.otworz_folder_wynikow)
+        ukl_kafelek.addWidget(self.btn_folder_wynikow)
 
         self.btn_ustawienia = ToolButton(FluentIcon.SETTING, kafelek_akcji)
         self.btn_ustawienia.setFixedSize(38, 38)
         self.btn_ustawienia.setToolTip("Ustawienia")
+        self.btn_ustawienia.installEventFilter(
+            ToolTipFilter(self.btn_ustawienia, showDelay=250, position=ToolTipPosition.TOP)
+        )
         self.btn_ustawienia.clicked.connect(self.przelacz_ustawienia)
         ukl_kafelek.addWidget(self.btn_ustawienia)
 
@@ -422,15 +466,19 @@ class OknoGlowne(FluentWidget):
     def _przy_zmianie_daty_nagrania(self, _qdate):
         if not self.sw_tryb_kolejki.isChecked():
             self.btn_wyczysc_date.show()
+        self._odswiez_podglad_nazwy_std()
 
     def _przy_resecie_daty_nagrania(self):
         self.btn_wyczysc_date.hide()
+        self._odswiez_podglad_nazwy_std()
 
     def _przy_zmianie_daty_form_kolejki(self, _qdate):
         self.btn_wyczysc_date_kolejki.show()
+        self._odswiez_podglad_nazwy_kol()
 
     def _przy_resecie_daty_form_kolejki(self):
         self.btn_wyczysc_date_kolejki.hide()
+        self._odswiez_podglad_nazwy_kol()
 
     def _uruchom_aktywny_tryb(self):
         if self.sw_tryb_kolejki.isChecked():
@@ -473,6 +521,8 @@ class OknoGlowne(FluentWidget):
             self.btn_start.setText("Przetwórz kolejkę")
             self.picker_daty.hide()
             self.btn_wyczysc_date.hide()
+            self.lbl_podglad_nazwy.setText("")
+            self.lbl_podglad_nazwy.setToolTip("")
         else:
             self.stacked_tryb.setCurrentWidget(self.strona_analizy)
             self.lbl_tytul_glowny.setText("Analiza nagrania")
@@ -482,6 +532,7 @@ class OknoGlowne(FluentWidget):
             self.btn_start.setText("Rozpocznij analizę")
             self.picker_daty.show()
             self.btn_wyczysc_date.setVisible(self.picker_daty.pobierz_date_str() is not None)
+            self._odswiez_podglad_nazwy_std()
         self._odswiez_etykiety_trybu(czy_kolejka)
 
     def _odswiez_etykiety_trybu(self, czy_kolejka):
@@ -577,9 +628,10 @@ class OknoGlowne(FluentWidget):
         wiersz_folder.setSpacing(8)
         self.edit_std_folder = LineEdit(str_folder)
         self.edit_std_folder.setAcceptDrops(False)
-        self.edit_std_folder.setText(DOMYSLNY_FOLDER_WEJSCIOWY)
+        self.edit_std_folder.setText(self._folder_wejsciowy)
         self.edit_std_folder.setPlaceholderText("Wybierz folder z nagraniami audio lub archiwami ZIP...")
         self.edit_std_folder.textChanged.connect(self._odswiez_licznik_folderu_standard)
+        self.edit_std_folder.editingFinished.connect(self._zapisz_folder_wejsciowy_z_pola)
         wiersz_folder.addWidget(self.edit_std_folder, 1)
 
         self.btn_std_folder = PushButton(FluentIcon.FOLDER, "Wybierz folder...", str_folder)
@@ -667,12 +719,14 @@ class OknoGlowne(FluentWidget):
         ukl_bed_cus.setSpacing(8)
         self.edit_std_custom_bed = LineEdit(str_bed_cus)
         self.edit_std_custom_bed.setPlaceholderText("Ścieżka do pliku audio podkładu...")
+        self.edit_std_custom_bed.textChanged.connect(self._odswiez_podglad_nazwy_std)
         self.btn_std_custom_bed = PushButton(FluentIcon.FOLDER, "Wybierz plik...", str_bed_cus)
         self.btn_std_custom_bed.clicked.connect(self.wybierz_customowy_bed_std)
         self.edit_std_custom_sufiks = LineEdit(str_bed_cus)
         self.edit_std_custom_sufiks.setText("_CUSTOM")
         self.edit_std_custom_sufiks.setPlaceholderText("_CUSTOM")
         self.edit_std_custom_sufiks.setFixedWidth(120)
+        self.edit_std_custom_sufiks.textChanged.connect(self._odswiez_podglad_nazwy_std)
         ukl_bed_cus.addWidget(self.edit_std_custom_bed, 1)
         ukl_bed_cus.addWidget(self.btn_std_custom_bed)
         ukl_bed_cus.addWidget(BodyLabel("Sufiks:", str_bed_cus))
@@ -693,15 +747,14 @@ class OknoGlowne(FluentWidget):
         self.edit_std_brak_sufiks.setText(DOMYSLNY_SUFIKS_BRAK_BEDA)
         self.edit_std_brak_sufiks.setPlaceholderText("_MOWA")
         self.edit_std_brak_sufiks.setFixedWidth(120)
+        self.edit_std_brak_sufiks.textChanged.connect(self._odswiez_podglad_nazwy_std)
         ukl_bed_brak.addWidget(lbl_brak_opis, 1)
         ukl_bed_brak.addWidget(BodyLabel("Sufiks:", str_bed_brak))
         ukl_bed_brak.addWidget(self.edit_std_brak_sufiks)
         self.stos_std_bed.addWidget(str_bed_brak)
 
         uklad_bed.addWidget(self.stos_std_bed)
-        self.seg_std_bed.currentItemChanged.connect(
-            lambda klucz: self.stos_std_bed.setCurrentIndex({"zapisany": 0, "custom": 1, "brak": 2}[klucz])
-        )
+        self.seg_std_bed.currentItemChanged.connect(self._przy_zmianie_typu_beda_std)
         uklad.addWidget(karta_bed)
         uklad.addStretch(1)
 
@@ -790,6 +843,7 @@ class OknoGlowne(FluentWidget):
         self.edit_kol_custom_sufiks.setAcceptDrops(False)
         self.edit_kol_custom_sufiks.setPlaceholderText("_CUSTOM")
         self.edit_kol_custom_sufiks.setFixedWidth(120)
+        self.edit_kol_custom_sufiks.textChanged.connect(self._odswiez_podglad_nazwy_kol)
         ukl_kc.addWidget(self.edit_kol_custom_bed, 1)
         ukl_kc.addWidget(self.btn_kol_custom_bed)
         ukl_kc.addWidget(BodyLabel("Sufiks:", str_kc))
@@ -809,14 +863,13 @@ class OknoGlowne(FluentWidget):
         self.edit_kol_brak_sufiks.setText(DOMYSLNY_SUFIKS_BRAK_BEDA)
         self.edit_kol_brak_sufiks.setPlaceholderText("_MOWA")
         self.edit_kol_brak_sufiks.setFixedWidth(120)
+        self.edit_kol_brak_sufiks.textChanged.connect(self._odswiez_podglad_nazwy_kol)
         ukl_kb.addWidget(BodyLabel("Sufiks:", str_kb))
         ukl_kb.addWidget(self.edit_kol_brak_sufiks)
         self.stos_kol_bed.addWidget(str_kb)
 
         uklad_form.addWidget(self.stos_kol_bed)
-        self.seg_kol_bed.currentItemChanged.connect(
-            lambda klucz: self.stos_kol_bed.setCurrentIndex({"zapisany": 0, "custom": 1, "brak": 2}[klucz])
-        )
+        self.seg_kol_bed.currentItemChanged.connect(self._przy_zmianie_typu_beda_kol)
 
         wiersz_dodaj = QHBoxLayout()
         wiersz_dodaj.setSpacing(8)
@@ -834,12 +887,14 @@ class OknoGlowne(FluentWidget):
         self.btn_wyczysc_date_kolejki.hide()
         wiersz_dodaj.addWidget(self.btn_wyczysc_date_kolejki)
 
-        lbl_kol_info = CaptionLabel(
-            "Pliki w pozycji łączą się według kolejności nazw.",
-            self.karta_kol_form,
+        self.lbl_kol_podglad_nazwy = CaptionLabel("", self.karta_kol_form)
+        self.lbl_kol_podglad_nazwy.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )
-        wiersz_dodaj.addWidget(lbl_kol_info)
-        wiersz_dodaj.addStretch(1)
+        self.lbl_kol_podglad_nazwy.installEventFilter(
+            ToolTipFilter(self.lbl_kol_podglad_nazwy, showDelay=250, position=ToolTipPosition.TOP)
+        )
+        wiersz_dodaj.addWidget(self.lbl_kol_podglad_nazwy, 1)
         self.btn_dodaj_do_kolejki = PrimaryPushButton(
             FluentIcon.ADD, "Dodaj do kolejki", self.karta_kol_form
         )
@@ -1085,6 +1140,53 @@ class OknoGlowne(FluentWidget):
         grupa_sys.addSettingCard(self.karta_ust_reset)
         uklad.addWidget(grupa_sys)
 
+        # 6. O programie
+        uklad.addWidget(StrongBodyLabel("O programie", self.strona_ustawien))
+        karta_o_prog = CardWidget(self.strona_ustawien)
+        ukl_o_prog = QHBoxLayout(karta_o_prog)
+        ukl_o_prog.setContentsMargins(18, 14, 18, 14)
+        ukl_o_prog.setSpacing(14)
+
+        lbl_ikona_app = QLabel(karta_o_prog)
+        lbl_ikona_app.setFixedSize(44, 44)
+        if self._sciezka_ikony:
+            pix = QIcon(self._sciezka_ikony).pixmap(128, 128).scaled(
+                44,
+                44,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            lbl_ikona_app.setPixmap(pix)
+        ukl_o_prog.addWidget(lbl_ikona_app, 0, Qt.AlignmentFlag.AlignTop)
+
+        kol_o_prog = QVBoxLayout()
+        kol_o_prog.setSpacing(4)
+
+        wiersz_nazwa_ver = QHBoxLayout()
+        wiersz_nazwa_ver.setSpacing(8)
+        wiersz_nazwa_ver.addWidget(StrongBodyLabel("Ekstraktor podcastów", karta_o_prog))
+        self.lbl_wersja_badge = CaptionLabel(f"v{WERSJA_APLIKACJI}", karta_o_prog)
+        wiersz_nazwa_ver.addWidget(self.lbl_wersja_badge)
+        wiersz_nazwa_ver.addStretch(1)
+        kol_o_prog.addLayout(wiersz_nazwa_ver)
+
+        lbl_opis_app = BodyLabel(
+            "Automatyczne wyodrębnianie wypowiedzi z nagrań radiowych oraz archiwów ZIP "
+            "z obsługą bedów, trybu kolejki i eksportu projektów REAPER (.rpp).",
+            karta_o_prog,
+        )
+        lbl_opis_app.setWordWrap(True)
+        kol_o_prog.addWidget(lbl_opis_app)
+
+        lbl_tech_app = CaptionLabel(
+            "PySide6 + Fluent Design  |  inaSpeechSegmenter  |  Log-CQT",
+            karta_o_prog,
+        )
+        kol_o_prog.addWidget(lbl_tech_app)
+        ukl_o_prog.addLayout(kol_o_prog, 1)
+        uklad.addWidget(karta_o_prog)
+
+        self._odswiez_styl_wersji()
         uklad.addStretch(1)
 
     # --- Synchronizacja ustawień i motywu ---
@@ -1107,9 +1209,19 @@ class OknoGlowne(FluentWidget):
             self.karta_kol_form.odswiez_styl_overlay()
         if hasattr(self, "sw_tryb_kolejki"):
             self._odswiez_etykiety_trybu(self.sw_tryb_kolejki.isChecked())
+        if hasattr(self, "lbl_wersja_badge"):
+            self._odswiez_styl_wersji()
         if zapisz:
             self.ustawienia_ui["motyw"] = klucz_motywu
             zapisz_ustawienia_ui(self.ustawienia_ui)
+
+    def _odswiez_styl_wersji(self):
+        ciemny = isDarkTheme()
+        akcent = "#4CC2FF" if ciemny else "#0078D4"
+        tlo = "rgba(76, 194, 255, 0.16)" if ciemny else "rgba(0, 120, 212, 0.10)"
+        self.lbl_wersja_badge.setStyleSheet(
+            f"color: {akcent}; background-color: {tlo}; border-radius: 5px; padding: 2px 8px;"
+        )
 
     def _przy_zmianie_motywu_combo(self, indeks):
         klucze = {0: "auto", 1: "light", 2: "dark"}
@@ -1117,10 +1229,28 @@ class OknoGlowne(FluentWidget):
 
     def _zapisz_ustawienia_trwale(self):
         self.ustawienia_ui["folder_wyjsciowy"] = self._folder_wyjsciowy
+        self.ustawienia_ui["folder_wejsciowy"] = self._folder_wejsciowy
+        self.ustawienia_ui["ostatni_katalog"] = self.ostatni_katalog
+        self.ustawienia_ui["ostatni_bed"] = self._ostatni_bed
         self.ustawienia_ui["prog"] = self._prog
         self.ustawienia_ui["uzyj_side"] = self._uzyj_side
         self.ustawienia_ui["scalaj_przerwy"] = self._scalaj_przerwy
         zapisz_ustawienia_ui(self.ustawienia_ui)
+
+    def otworz_folder_wynikow(self):
+        cel = self._folder_wyjsciowy or DOMYSLNY_FOLDER_WYJSCIOWY
+        try:
+            otworz_folder(cel)
+        except Exception as e:
+            self._pokaz_blad_toast("Nie można otworzyć folderu", str(e))
+
+    def _zapisz_folder_wejsciowy_z_pola(self):
+        sciezka = self.edit_std_folder.text().strip()
+        if sciezka and os.path.isdir(sciezka):
+            norm = os.path.normpath(sciezka)
+            self._folder_wejsciowy = norm
+            self.ostatni_katalog = norm
+            self._zapisz_ustawienia_trwale()
 
     def _ustaw_prog(self, wartosc):
         if self._synchronizacja_ustawien:
@@ -1170,6 +1300,129 @@ class OknoGlowne(FluentWidget):
             self.karta_ust_wyjscie.setContent(self._folder_wyjsciowy or "(nie wybrano)")
         if zapisz:
             self._zapisz_ustawienia_trwale()
+        self._odswiez_podglad_nazwy_std()
+        self._odswiez_podglad_nazwy_kol()
+
+    # --- Podgląd nazwy pliku wynikowego ---
+
+    def _przy_zmianie_typu_beda_std(self, klucz):
+        self.stos_std_bed.setCurrentIndex({"zapisany": 0, "custom": 1, "brak": 2}[klucz])
+        self._odswiez_podglad_nazwy_std()
+
+    def _przy_zmianie_typu_beda_kol(self, klucz):
+        self.stos_kol_bed.setCurrentIndex({"zapisany": 0, "custom": 1, "brak": 2}[klucz])
+        self._odswiez_podglad_nazwy_kol()
+
+    def _pierwszy_plik_do_podgladu(self, tryb_zrodla, folder_we, wybrane_pliki, sciezka_bedu=None):
+        if tryb_zrodla == "pliki":
+            istniejace = [p for p in wybrane_pliki if os.path.isfile(p)]
+            if not istniejace:
+                return None
+            return sorted(istniejace, key=lambda p: os.path.basename(p))[0]
+        if not folder_we or not os.path.isdir(folder_we):
+            return None
+        bed_abs = os.path.abspath(sciezka_bedu) if sciezka_bedu else None
+        try:
+            for nazwa in sorted(os.listdir(folder_we)):
+                pelna = os.path.join(folder_we, nazwa)
+                if (
+                    os.path.isfile(pelna)
+                    and nazwa.lower().endswith(ROZSZERZENIA_WEJSCIOWE)
+                    and os.path.abspath(pelna) != bed_abs
+                ):
+                    return pelna
+        except OSError:
+            return None
+        return None
+
+    def _oblicz_podglad_nazwy(self, data_reczna, pierwszy_plik, sufiks):
+        poprawny, _ = waliduj_sufiks(sufiks)
+        if not poprawny:
+            return "Wynik: niepoprawny sufiks", "Sufiks zawiera niedozwolone znaki nazwy pliku."
+
+        if data_reczna:
+            data_str = data_reczna
+            zrodlo_opisu = "data ustawiona ręcznie"
+        elif pierwszy_plik and os.path.isfile(pierwszy_plik):
+            z_nazwy = wykryj_date_z_nazwy(os.path.basename(pierwszy_plik))
+            if z_nazwy:
+                data_str = z_nazwy
+                zrodlo_opisu = f"data z nazwy pliku ({os.path.basename(pierwszy_plik)})"
+            else:
+                try:
+                    data_str = datetime.fromtimestamp(
+                        os.path.getmtime(pierwszy_plik)
+                    ).strftime("%Y.%m.%d")
+                    zrodlo_opisu = f"data modyfikacji pliku ({os.path.basename(pierwszy_plik)})"
+                except OSError:
+                    data_str = "RRRR.MM.DD"
+                    zrodlo_opisu = "data zostanie pobrana po wskazaniu nagrania"
+        else:
+            data_str = "RRRR.MM.DD"
+            zrodlo_opisu = "data zostanie pobrana automatycznie po wskazaniu nagrania"
+
+        if data_str != "RRRR.MM.DD" and self._folder_wyjsciowy:
+            pelna = unikalna_sciezka_wyjsciowa(self._folder_wyjsciowy, data_str, sufiks)
+            nazwa_pliku = os.path.basename(pelna)
+        else:
+            nazwa_pliku = f"{data_str}{sufiks}.mp3"
+            pelna = os.path.join(self._folder_wyjsciowy, nazwa_pliku) if self._folder_wyjsciowy else nazwa_pliku
+
+        podpowiedz = f"Plik wynikowy: {pelna}\nŹródło daty: {zrodlo_opisu}"
+        return f"Wynik: {nazwa_pliku}", podpowiedz
+
+    def _odswiez_podglad_nazwy_std(self):
+        if not hasattr(self, "lbl_podglad_nazwy") or not hasattr(self, "picker_daty"):
+            return
+        if hasattr(self, "sw_tryb_kolejki") and self.sw_tryb_kolejki.isChecked():
+            self.lbl_podglad_nazwy.setText("")
+            self.lbl_podglad_nazwy.setToolTip("")
+            return
+        typ_beda = self.seg_std_bed.currentRouteKey()
+        sciezka_bedu = None
+        if typ_beda == "zapisany":
+            nazwa = self.combo_std_bed.currentText()
+            sufiks = self.bedy[nazwa]["sufiks"] if nazwa in self.bedy else ""
+            if nazwa in self.bedy:
+                sciezka_bedu = sciezka_zapisanego_beda(self.bedy, nazwa)
+        elif typ_beda == "custom":
+            sufiks = self.edit_std_custom_sufiks.text().strip()
+            sciezka_bedu = self.edit_std_custom_bed.text().strip() or None
+        else:
+            sufiks = self.edit_std_brak_sufiks.text().strip()
+
+        pierwszy = self._pierwszy_plik_do_podgladu(
+            self.seg_std_zrodlo.currentRouteKey(),
+            self.edit_std_folder.text().strip(),
+            self.standard_wybrane_pliki,
+            sciezka_bedu=sciezka_bedu,
+        )
+        tekst, podpowiedz = self._oblicz_podglad_nazwy(
+            self.picker_daty.pobierz_date_str(), pierwszy, sufiks
+        )
+        self.lbl_podglad_nazwy.setText(tekst)
+        self.lbl_podglad_nazwy.setToolTip(podpowiedz)
+
+    def _odswiez_podglad_nazwy_kol(self):
+        if not hasattr(self, "lbl_kol_podglad_nazwy") or not hasattr(self, "picker_daty_kolejki"):
+            return
+        typ_beda = self.seg_kol_bed.currentRouteKey()
+        if typ_beda == "zapisany":
+            nazwa = self.combo_kol_bed.currentText()
+            sufiks = self.bedy[nazwa]["sufiks"] if nazwa in self.bedy else ""
+        elif typ_beda == "custom":
+            sufiks = self.edit_kol_custom_sufiks.text().strip()
+        else:
+            sufiks = self.edit_kol_brak_sufiks.text().strip()
+
+        pierwszy = self._pierwszy_plik_do_podgladu(
+            "pliki", "", self.kolejka_wybrane_pliki
+        )
+        tekst, podpowiedz = self._oblicz_podglad_nazwy(
+            self.picker_daty_kolejki.pobierz_date_str(), pierwszy, sufiks
+        )
+        self.lbl_kol_podglad_nazwy.setText(tekst)
+        self.lbl_kol_podglad_nazwy.setToolTip(podpowiedz)
 
     # --- Obsługa źródeł w trybie standardowym ---
 
@@ -1197,14 +1450,17 @@ class OknoGlowne(FluentWidget):
                 self.lbl_std_licznik.setText(f"Wybrano: {odmien_pliki(len(self.standard_wybrane_pliki))}")
             else:
                 self.lbl_std_licznik.setText("Nie wybrano plików")
+            self._odswiez_podglad_nazwy_std()
             return
 
         folder = self.edit_std_folder.text().strip()
         ile = self._policz_pliki_w_folderze(folder)
         if ile is None:
             self.lbl_std_licznik.setText("Folder nie istnieje")
+            self._odswiez_podglad_nazwy_std()
             return
         self.lbl_std_licznik.setText(f"W folderze: {odmien_pliki(ile)}")
+        self._odswiez_podglad_nazwy_std()
 
     def _zastosuj_pliki_standard(self, pliki, pominiete_z_drop=0):
         poprawne, bledy = waliduj_pliki_wejsciowe(pliki)
@@ -1215,6 +1471,7 @@ class OknoGlowne(FluentWidget):
             return
 
         self.ostatni_katalog = os.path.dirname(poprawne[0])
+        self._zapisz_ustawienia_trwale()
         self.standard_wybrane_pliki = poprawne
         self.drop_std_pliki.ustaw_tekst(
             f"Wybrano: {odmien_pliki(len(poprawne))}",
@@ -1244,6 +1501,9 @@ class OknoGlowne(FluentWidget):
             )
             return
 
+        self._folder_wejsciowy = folder_norm
+        self.ostatni_katalog = folder_norm
+        self._zapisz_ustawienia_trwale()
         self.edit_std_folder.setText(folder_norm)
         self.seg_std_zrodlo.setCurrentItem("folder")
         self._odswiez_licznik_folderu_standard()
@@ -1319,10 +1579,18 @@ class OknoGlowne(FluentWidget):
     def _aktualizuj_podglad_beda_std(self, nazwa=None):
         cel = nazwa if nazwa is not None else self.combo_std_bed.currentText()
         self.lbl_std_bed_info.setText(self._sformatuj_podglad_beda(cel))
+        if nazwa is not None and cel in self.bedy and cel != self._ostatni_bed:
+            self._ostatni_bed = cel
+            self._zapisz_ustawienia_trwale()
+        self._odswiez_podglad_nazwy_std()
 
     def _aktualizuj_podglad_beda_kol(self, nazwa=None):
         cel = nazwa if nazwa is not None else self.combo_kol_bed.currentText()
         self.lbl_kol_bed_info.setText(self._sformatuj_podglad_beda(cel))
+        if nazwa is not None and cel in self.bedy and cel != self._ostatni_bed:
+            self._ostatni_bed = cel
+            self._zapisz_ustawienia_trwale()
+        self._odswiez_podglad_nazwy_kol()
 
     def odswiez_liste_bedow(self, zaznacz_nazwe=None):
         poprz_std = zaznacz_nazwe or self.combo_std_bed.currentText()
@@ -1478,8 +1746,10 @@ class OknoGlowne(FluentWidget):
             return
 
         self.ostatni_katalog = os.path.dirname(poprawne[0])
+        self._zapisz_ustawienia_trwale()
         self.kolejka_wybrane_pliki = poprawne
         self.edit_kol_pliki.setText(formatuj_wybrane_pliki(poprawne))
+        self._odswiez_podglad_nazwy_kol()
 
         if lacznie_pominietych > 0:
             self._pokaz_sukces(
@@ -1510,6 +1780,7 @@ class OknoGlowne(FluentWidget):
             return
         self.kolejka_wybrane_pliki = []
         self.edit_kol_pliki.clear()
+        self._odswiez_podglad_nazwy_kol()
 
     def wybierz_custom_bed_kolejki(self):
         sciezka, _ = QFileDialog.getOpenFileName(
@@ -1603,6 +1874,7 @@ class OknoGlowne(FluentWidget):
         self.kolejka_wybrane_pliki = []
         self.edit_kol_pliki.clear()
         self.picker_daty_kolejki.reset()
+        self._odswiez_podglad_nazwy_kol()
         if self.seg_kol_bed.currentRouteKey() == "custom":
             self.edit_kol_custom_bed.clear()
             self.edit_kol_custom_sufiks.clear()
@@ -1781,6 +2053,13 @@ class OknoGlowne(FluentWidget):
         self.bedy = {k: dict(v) for k, v in DOMYSLNE_BEDY.items()}
 
         self.seg_std_zrodlo.setCurrentItem("folder")
+        self._folder_wejsciowy = DOMYSLNY_FOLDER_WEJSCIOWY
+        self.ostatni_katalog = (
+            DOMYSLNY_FOLDER_WEJSCIOWY
+            if os.path.isdir(DOMYSLNY_FOLDER_WEJSCIOWY)
+            else KATALOG_SKRYPTU
+        )
+        self._ostatni_bed = DOMYSLNY_BED
         self.edit_std_folder.setText(DOMYSLNY_FOLDER_WEJSCIOWY)
         self.wyczysc_pliki_standard()
         self._ustaw_folder_wyjsciowy(DOMYSLNY_FOLDER_WYJSCIOWY)
@@ -2066,6 +2345,8 @@ class OknoGlowne(FluentWidget):
         self.przetwarzanie_aktywne = False
         self._przerywanie_w_toku = False
         self._ustaw_stan_przetwarzania(False)
+        self._odswiez_podglad_nazwy_std()
+        self._odswiez_podglad_nazwy_kol()
 
         zapisane = wynik.get("zapisane_pliki", [])
         if self.dymek_postepu is not None:
@@ -2078,6 +2359,8 @@ class OknoGlowne(FluentWidget):
                 pass
             self.dymek_postepu = None
 
+        QApplication.alert(self, 0)
+
         dialog = OknoZakonczeniaDialog(
             podsumowanie=wynik.get("podsumowanie", "Zakończono przetwarzanie."),
             folder_wy=wynik["folder_wy"],
@@ -2085,6 +2368,7 @@ class OknoGlowne(FluentWidget):
             projekty_reaper=wynik.get("projekty_reaper", []),
             on_otworz_folder=otworz_folder,
             on_popraw_reaper=self.otworz_w_reaperze,
+            on_otworz_plik=otworz_plik,
             parent=self,
         )
         dialog.exec()
@@ -2093,6 +2377,8 @@ class OknoGlowne(FluentWidget):
         self.przetwarzanie_aktywne = False
         self._przerywanie_w_toku = False
         self._ustaw_stan_przetwarzania(False)
+        self._odswiez_podglad_nazwy_std()
+        self._odswiez_podglad_nazwy_kol()
 
         if self.dymek_postepu is not None:
             try:
@@ -2113,6 +2399,8 @@ class OknoGlowne(FluentWidget):
         self.przetwarzanie_aktywne = False
         self._przerywanie_w_toku = False
         self._ustaw_stan_przetwarzania(False)
+        self._odswiez_podglad_nazwy_std()
+        self._odswiez_podglad_nazwy_kol()
 
         krotki = komunikat.splitlines()[0] if komunikat else "Wystąpił nieoczekiwany błąd."
         if self.dymek_postepu is not None:
@@ -2122,6 +2410,7 @@ class OknoGlowne(FluentWidget):
                 pass
             self.dymek_postepu = None
 
+        QApplication.alert(self, 0)
         self._pokaz_blad_okno("Błąd przetwarzania", komunikat)
 
     # --- Otwieranie projektów REAPER (.rpp) na żądanie ---
@@ -2268,10 +2557,20 @@ class OknoGlowne(FluentWidget):
 
 def main():
     multiprocessing.freeze_support()
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                f"EkstraktorPodcastow.App.{WERSJA_APLIKACJI}"
+            )
+        except Exception:
+            pass
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     app = QApplication(sys.argv)
+    sciezka_ikony = znajdz_ikone_aplikacji()
+    if sciezka_ikony:
+        app.setWindowIcon(QIcon(sciezka_ikony))
     okno = OknoGlowne()
     okno.show()
     sys.exit(app.exec())

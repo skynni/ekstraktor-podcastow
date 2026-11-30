@@ -435,6 +435,7 @@ class OknoZakonczeniaDialog(MessageBoxBase):
         projekty_reaper,
         on_otworz_folder,
         on_popraw_reaper,
+        on_otworz_plik=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -442,6 +443,7 @@ class OknoZakonczeniaDialog(MessageBoxBase):
         self._projekty_reaper = projekty_reaper or []
         self._on_otworz_folder = on_otworz_folder
         self._on_popraw_reaper = on_popraw_reaper
+        self._on_otworz_plik = on_otworz_plik
 
         self.widget.setMinimumWidth(520)
 
@@ -455,18 +457,24 @@ class OknoZakonczeniaDialog(MessageBoxBase):
         self.viewLayout.addWidget(opis)
 
         if zapisane_pliki:
-            lista = QListWidget(self)
-            lista.setMaximumHeight(130)
-            lista.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            lista.setStyleSheet(
+            self.lista_plikow = QListWidget(self)
+            self.lista_plikow.setMaximumHeight(130)
+            self.lista_plikow.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.lista_plikow.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+            self.lista_plikow.setStyleSheet(
                 "QListWidget { border-radius: 6px; padding: 4px; background: rgba(128,128,128,0.08); }"
             )
             for sciezka in zapisane_pliki:
-                lista.addItem(QListWidgetItem(os.path.basename(sciezka)))
-            self.viewLayout.addWidget(lista)
+                element = QListWidgetItem(os.path.basename(sciezka))
+                element.setData(Qt.ItemDataRole.UserRole, sciezka)
+                element.setToolTip("Kliknij dwukrotnie, aby odsłuchać ten plik")
+                self.lista_plikow.addItem(element)
+            self.lista_plikow.itemDoubleClicked.connect(self._dwuklik_pliku)
+            self.viewLayout.addWidget(self.lista_plikow)
 
             podpowiedz = CaptionLabel(
-                "Kliknięcie 'Popraw w Reaper' wygeneruje projekt .rpp z oryginalnymi nagraniami i markerami.",
+                "Kliknij dwukrotnie plik na liście, aby go od razu odsłuchać. "
+                "'Popraw w Reaper' wygeneruje projekt .rpp z oryginalnymi nagraniami i markerami.",
                 self,
             )
             podpowiedz.setWordWrap(True)
@@ -489,6 +497,11 @@ class OknoZakonczeniaDialog(MessageBoxBase):
         self.buttonLayout.addWidget(self.przycisk_folder, 1)
         self.buttonLayout.addWidget(self.przycisk_reaper, 1)
         self.buttonLayout.addWidget(self.przycisk_ok, 0)
+
+    def _dwuklik_pliku(self, item):
+        sciezka = item.data(Qt.ItemDataRole.UserRole)
+        if sciezka and self._on_otworz_plik is not None:
+            self._on_otworz_plik(sciezka)
 
     def _klik_reaper(self):
         self._on_popraw_reaper(self._projekty_reaper, self._folder_wy, self)
@@ -757,7 +770,7 @@ class WyborDatyPicker(CalendarPicker):
             self.setMinimumWidth(155)
             self.setFixedHeight(38)
         self.setToolTip(
-            "Domyślnie data w nazwie pliku wynikowego jest pobierana automatycznie z pliku wejściowego.\n"
+            "Domyślnie data jest wykrywana z nazwy pliku wejściowego (lub z jego daty modyfikacji).\n"
             "Kliknij, aby ręcznie ustawić datę audycji."
         )
         self.installEventFilter(ToolTipFilter(self, showDelay=250, position=ToolTipPosition.TOP))
