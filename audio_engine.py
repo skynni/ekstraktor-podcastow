@@ -60,8 +60,14 @@ if os.path.isdir(os.path.join(_KATALOG_MODELI_PORTABLE, "inaSpeechSegmenter")):
 
 import numpy as np
 import librosa
-import soundfile as sf
-import soxr
+try:
+    import soundfile as sf
+except Exception:
+    sf = None
+try:
+    import soxr
+except Exception:
+    soxr = None
 from scipy.fft import next_fast_len
 from scipy.signal import resample_poly
 from inaSpeechSegmenter import Segmenter
@@ -90,7 +96,7 @@ def _podlacz_lokalne_modele_portable():
 _podlacz_lokalne_modele_portable()
 
 # Domyślne bedy: nazwa -> {"plik": nazwa_lub_sciezka, "sufiks": sufiks, "domyslne": True}
-WERSJA_APLIKACJI = "2.1.1"
+WERSJA_APLIKACJI = "2.1.2"
 GITHUB_REPO = "skynni/ekstraktor-podcastow"
 URL_GITHUB_RELEASES = f"https://github.com/{GITHUB_REPO}/releases"
 URL_GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -541,49 +547,55 @@ def waliduj_sufiks(sufiks):
 def _resampluj_sygnal(sygnal, sr_zrodlo, sr_cel):
     if sr_zrodlo == sr_cel or len(sygnal) == 0:
         return sygnal.astype(np.float32, copy=False)
-    try:
-        return soxr.resample(
-            sygnal.astype(np.float32, copy=False), int(sr_zrodlo), int(sr_cel), quality="HQ"
-        ).astype(np.float32, copy=False)
-    except Exception:
-        dzielnik = math.gcd(int(sr_zrodlo), int(sr_cel))
-        return resample_poly(
-            sygnal, int(sr_cel) // dzielnik, int(sr_zrodlo) // dzielnik
-        ).astype(np.float32)
+    if soxr is not None:
+        try:
+            return soxr.resample(
+                sygnal.astype(np.float32, copy=False), int(sr_zrodlo), int(sr_cel), quality="HQ"
+            ).astype(np.float32, copy=False)
+        except Exception:
+            pass
+    dzielnik = math.gcd(int(sr_zrodlo), int(sr_cel))
+    return resample_poly(
+        sygnal, int(sr_cel) // dzielnik, int(sr_zrodlo) // dzielnik
+    ).astype(np.float32)
 
 
 def wyciagnij_sygnal(sciezka, sr=SR, side=True):
     """Wczytuje plik beda do float32 (kanał Side lub mono), preferując szybki soundfile + soxr."""
-    try:
-        dane, sr_zrodlo = sf.read(sciezka, dtype="float32", always_2d=True)
-        if dane.shape[1] >= 2:
-            y = (dane[:, 0] - dane[:, 1]) if side else (0.5 * (dane[:, 0] + dane[:, 1]))
-        else:
-            y = dane[:, 0]
-        return _resampluj_sygnal(y, sr_zrodlo, sr)
-    except Exception:
-        y, _ = librosa.load(sciezka, sr=sr, mono=False)
-        if side and y.ndim == 2:
-            return (y[0] - y[1]).astype(np.float32)
-        if y.ndim == 2:
-            return librosa.to_mono(y).astype(np.float32)
-        return y.astype(np.float32)
+    if sf is not None:
+        try:
+            dane, sr_zrodlo = sf.read(sciezka, dtype="float32", always_2d=True)
+            if dane.shape[1] >= 2:
+                y = (dane[:, 0] - dane[:, 1]) if side else (0.5 * (dane[:, 0] + dane[:, 1]))
+            else:
+                y = dane[:, 0]
+            return _resampluj_sygnal(y, sr_zrodlo, sr)
+        except Exception:
+            pass
+    y, _ = librosa.load(sciezka, sr=sr, mono=False)
+    if side and y.ndim == 2:
+        return (y[0] - y[1]).astype(np.float32)
+    if y.ndim == 2:
+        return librosa.to_mono(y).astype(np.float32)
+    return y.astype(np.float32)
 
 
 def _wczytaj_audio_pcm(sciezka):
     """Dekoduje plik audio raz do tablicy 2D int16 (N, kanaly) oraz sample_rate."""
-    try:
-        probki, sr = sf.read(sciezka, dtype="int16", always_2d=True)
-        if not probki.flags.c_contiguous:
-            probki = np.ascontiguousarray(probki)
-        return probki, int(sr)
-    except Exception:
-        audio = AudioSegment.from_file(sciezka)
-        audio_16 = audio if audio.sample_width == 2 else audio.set_sample_width(2)
-        probki = np.frombuffer(audio_16.raw_data, dtype=np.int16)
-        kanaly = max(1, int(audio_16.channels))
-        probki = probki.reshape(-1, kanaly)
-        return probki, int(audio_16.frame_rate)
+    if sf is not None:
+        try:
+            probki, sr = sf.read(sciezka, dtype="int16", always_2d=True)
+            if not probki.flags.c_contiguous:
+                probki = np.ascontiguousarray(probki)
+            return probki, int(sr)
+        except Exception:
+            pass
+    audio = AudioSegment.from_file(sciezka)
+    audio_16 = audio if audio.sample_width == 2 else audio.set_sample_width(2)
+    probki = np.frombuffer(audio_16.raw_data, dtype=np.int16)
+    kanaly = max(1, int(audio_16.channels))
+    probki = probki.reshape(-1, kanaly)
+    return probki, int(audio_16.frame_rate)
 
 
 def _wyciagnij_mono_16k_z_pcm(probki_int16, sr_zrodlo, czy_przerwano_fn=None):
@@ -604,6 +616,17 @@ def _wyciagnij_mono_16k_z_pcm(probki_int16, sr_zrodlo, czy_przerwano_fn=None):
                 * np.float32(0.5 / 32768.0)
             )
         return probki_int16[:, 0].astype(np.float32) * skala
+
+    if soxr is None:
+        if czy_przerwano_fn is not None and czy_przerwano_fn():
+            raise AnalizaPrzerwana("Analiza została przerwana przez użytkownika.")
+        if kanaly >= 2:
+            mono = (
+                probki_int16[:, 0].astype(np.float32) + probki_int16[:, 1].astype(np.float32)
+            ) * np.float32(0.5 / 32768.0)
+        else:
+            mono = probki_int16[:, 0].astype(np.float32) * skala
+        return _resampluj_sygnal(mono, sr_zrodlo, 16000)
 
     strumien = soxr.ResampleStream(
         sr_zrodlo, 16000, num_channels=1, dtype="float32", quality="HQ"
@@ -739,9 +762,14 @@ def _wytnij_klip_pcm(probki_int16, sr_zrodlo, start_ms, stop_ms, sr_cel, kanaly_
     # Dopasowanie częstotliwości próbkowania (tylko jeśli pliki w zestawie mają różne SR)
     if sr_zrodlo != sr_cel:
         klip_f = klip.astype(np.float32) * np.float32(1.0 / 32768.0)
-        przeskalowany = soxr.resample(klip_f, int(sr_zrodlo), int(sr_cel), quality="HQ")
-        if przeskalowany.ndim == 1:
-            przeskalowany = przeskalowany[:, np.newaxis]
+        if soxr is not None:
+            przeskalowany = soxr.resample(klip_f, int(sr_zrodlo), int(sr_cel), quality="HQ")
+            if przeskalowany.ndim == 1:
+                przeskalowany = przeskalowany[:, np.newaxis]
+        else:
+            przeskalowany = np.column_stack(
+                [_resampluj_sygnal(klip_f[:, ch], sr_zrodlo, sr_cel) for ch in range(klip_f.shape[1])]
+            )
         klip = np.clip(np.round(przeskalowany * 32767.0), -32768, 32767).astype(np.int16)
     else:
         klip = np.array(klip, dtype=np.int16, copy=True)

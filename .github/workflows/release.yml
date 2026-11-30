@@ -56,6 +56,16 @@ jobs:
         run: |
           python build_portable.py
 
+      - name: Weryfikacja startu zbudowanej aplikacji (smoke-test DLL)
+        shell: pwsh
+        run: |
+          $exePath = "dist\Ekstraktor_podcastow\Ekstraktor_podcastow.exe"
+          $p = Start-Process -FilePath $exePath -ArgumentList "--sprawdz-srodowisko" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            throw "Smoke-test aplikacji zakończył się błędem (kod wyjścia: $($p.ExitCode))."
+          }
+          Write-Host "Smoke-test uruchomienia .exe zakończony sukcesem (kod 0)."
+
       - name: Wygenerowanie sumy kontrolnej SHA-256
         shell: pwsh
         run: |

@@ -45,6 +45,10 @@ def uruchom_pyinstaller():
         "inaSpeechSegmenter",
         "--collect-data",
         "qfluentwidgets",
+        "--collect-all",
+        "soxr",
+        "--collect-binaries",
+        "soundfile",
         "--collect-submodules",
         "inaSpeechSegmenter",
         "--collect-submodules",
@@ -59,8 +63,6 @@ def uruchom_pyinstaller():
         "sklearn.neighbors._partition_nodes",
         "--hidden-import",
         "pyannote.core",
-        "--hidden-import",
-        "soxr",
         "--hidden-import",
         "PySide6.QtSvg",
         "--hidden-import",
@@ -99,6 +101,20 @@ def uruchom_pyinstaller():
     if IKONA_APLIKACJI.is_file():
         polecenie.extend(["--icon", str(IKONA_APLIKACJI)])
         polecenie.extend(["--add-data", f"{IKONA_APLIKACJI};."])
+
+    # Jeśli wheel soxr używa delvewheel (katalog soxr.libs z DLL-kami), dołącz je jawnie
+    try:
+        import soxr as _soxr_mod
+
+        katalog_site = Path(_soxr_mod.__file__).resolve().parent.parent
+        katalog_soxr_libs = katalog_site / "soxr.libs"
+        if katalog_soxr_libs.is_dir():
+            for plik_dll in sorted(katalog_soxr_libs.glob("*.dll")):
+                polecenie.extend(["--add-binary", f"{plik_dll};soxr.libs"])
+                polecenie.extend(["--add-binary", f"{plik_dll};."])
+    except Exception:
+        pass
+
     polecenie.append(str(SKRYPT_GLOWNY))
     print("Uruchamianie PyInstaller...")
     subprocess.run(polecenie, cwd=KATALOG_PROJEKTU, check=True)

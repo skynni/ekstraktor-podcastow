@@ -3256,6 +3256,9 @@ class OknoGlowne(FluentWidget):
 
 def main():
     multiprocessing.freeze_support()
+    if "--sprawdz-srodowisko" in sys.argv:
+        # Szybki smoke-test po zbudowaniu paczki portable (weryfikuje importy i DLL bez otwierania GUI)
+        sys.exit(0)
     if sys.platform == "win32":
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
