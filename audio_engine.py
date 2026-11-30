@@ -196,14 +196,32 @@ def sciezka_zapisanego_beda(bedy, nazwa_beda):
 
 
 def wczytaj_ustawienia_ui():
-    domyslne = {"motyw": "auto"}
+    domyslne = {
+        "motyw": "auto",
+        "folder_wyjsciowy": DOMYSLNY_FOLDER_WYJSCIOWY,
+        "prog": DOMYSLNY_PROG,
+        "uzyj_side": DOMYSLNY_SIDE,
+        "scalaj_przerwy": DOMYSLNE_SCALANIE_PRZERW,
+    }
     if not os.path.isfile(PLIK_USTAWIEN_UI):
         return domyslne
     try:
         with open(PLIK_USTAWIEN_UI, "r", encoding="utf-8") as f:
             dane = json.load(f)
-        if isinstance(dane, dict):
-            domyslne.update(dane)
+        if not isinstance(dane, dict):
+            return domyslne
+        if dane.get("motyw") in ("auto", "light", "dark"):
+            domyslne["motyw"] = dane["motyw"]
+        folder = dane.get("folder_wyjsciowy")
+        if isinstance(folder, str) and folder.strip():
+            domyslne["folder_wyjsciowy"] = os.path.normpath(folder.strip())
+        prog = dane.get("prog")
+        if isinstance(prog, (int, float)) and not isinstance(prog, bool):
+            domyslne["prog"] = round(min(0.95, max(0.05, float(prog))), 2)
+        if isinstance(dane.get("uzyj_side"), bool):
+            domyslne["uzyj_side"] = dane["uzyj_side"]
+        if isinstance(dane.get("scalaj_przerwy"), bool):
+            domyslne["scalaj_przerwy"] = dane["scalaj_przerwy"]
     except Exception:
         pass
     return domyslne
@@ -509,16 +527,19 @@ def formatuj_wybrane_pliki(pliki):
     return f"({odmien_pliki(len(pliki))}) {nazwy}"
 
 
-def unikalna_sciezka_wyjsciowa(folder_wy, data_pliku, sufiks, zajete_sciezki):
+def unikalna_sciezka_wyjsciowa(folder_wy, data_pliku, sufiks, zajete_sciezki=None):
+    zajete = zajete_sciezki if zajete_sciezki is not None else set()
     podstawa = f"{data_pliku}{sufiks}"
     sciezka = os.path.join(folder_wy, f"{podstawa}.mp3")
-    if os.path.abspath(sciezka) not in zajete_sciezki:
+    abs_sciezka = os.path.abspath(sciezka)
+    if abs_sciezka not in zajete and not os.path.exists(abs_sciezka):
         return sciezka
 
     licznik = 2
     while True:
         kandydat = os.path.join(folder_wy, f"{podstawa}_{licznik}.mp3")
-        if os.path.abspath(kandydat) not in zajete_sciezki:
+        abs_kandydat = os.path.abspath(kandydat)
+        if abs_kandydat not in zajete and not os.path.exists(abs_kandydat):
             return kandydat
         licznik += 1
 
@@ -1240,8 +1261,7 @@ class SilnikAudio:
         if len(polaczona_mowa) > 0:
             status("Eksportowanie wynikowego pliku MP3...")
             data_do_nazwy = niestandardowa_data or data_pliku
-            nazwa_wyjsciowa = f"{data_do_nazwy}{sufiks}.mp3"
-            sciezka_wyjsciowa = os.path.join(folder_wy, nazwa_wyjsciowa)
+            sciezka_wyjsciowa = unikalna_sciezka_wyjsciowa(folder_wy, data_do_nazwy, sufiks)
             polaczona_mowa.export(sciezka_wyjsciowa, format="mp3")
             zapisane_pliki.append(sciezka_wyjsciowa)
             projekty_reaper.append(

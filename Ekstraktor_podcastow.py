@@ -130,10 +130,11 @@ class OknoGlowne(FluentWidget):
 
         self.silnik = SilnikAudio()
         self.watek_roboczy = None
-        self.dymek_postepu = None
         self.przetwarzanie_aktywne = False
         self._przerywanie_w_toku = False
         self._synchronizacja_ustawien = False
+        self._postep_maksimum = 0
+        self._aktywny_tryb_analizy = "standard"
 
         self.bedy, self._blad_konfiguracji = wczytaj_bedy()
         self.ustawienia_ui = wczytaj_ustawienia_ui()
@@ -146,11 +147,15 @@ class OknoGlowne(FluentWidget):
             else KATALOG_SKRYPTU
         )
 
-        # Wspólny stan ustawień
-        self._folder_wyjsciowy = DOMYSLNY_FOLDER_WYJSCIOWY
-        self._prog = DOMYSLNY_PROG
-        self._uzyj_side = DOMYSLNY_SIDE
-        self._scalaj_przerwy = DOMYSLNE_SCALANIE_PRZERW
+        # Wspólny stan ustawień (wczytany z ustawienia_ui.json)
+        self._folder_wyjsciowy = self.ustawienia_ui.get(
+            "folder_wyjsciowy", DOMYSLNY_FOLDER_WYJSCIOWY
+        )
+        self._prog = self.ustawienia_ui.get("prog", DOMYSLNY_PROG)
+        self._uzyj_side = self.ustawienia_ui.get("uzyj_side", DOMYSLNY_SIDE)
+        self._scalaj_przerwy = self.ustawienia_ui.get(
+            "scalaj_przerwy", DOMYSLNE_SCALANIE_PRZERW
+        )
 
         self._zastosuj_motyw(self.ustawienia_ui.get("motyw", "auto"), zapisz=False)
         setThemeColor("#0078D4")
@@ -1110,6 +1115,13 @@ class OknoGlowne(FluentWidget):
         klucze = {0: "auto", 1: "light", 2: "dark"}
         self._zastosuj_motyw(klucze.get(indeks, "auto"), zapisz=True)
 
+    def _zapisz_ustawienia_trwale(self):
+        self.ustawienia_ui["folder_wyjsciowy"] = self._folder_wyjsciowy
+        self.ustawienia_ui["prog"] = self._prog
+        self.ustawienia_ui["uzyj_side"] = self._uzyj_side
+        self.ustawienia_ui["scalaj_przerwy"] = self._scalaj_przerwy
+        zapisz_ustawienia_ui(self.ustawienia_ui)
+
     def _ustaw_prog(self, wartosc):
         if self._synchronizacja_ustawien:
             return
@@ -1120,6 +1132,7 @@ class OknoGlowne(FluentWidget):
             self.karta_zaawansowane.odswiez_podsumowanie(
                 self._prog, self._uzyj_side, self._scalaj_przerwy
             )
+            self._zapisz_ustawienia_trwale()
         finally:
             self._synchronizacja_ustawien = False
 
@@ -1133,6 +1146,7 @@ class OknoGlowne(FluentWidget):
             self.karta_zaawansowane.odswiez_podsumowanie(
                 self._prog, self._uzyj_side, self._scalaj_przerwy
             )
+            self._zapisz_ustawienia_trwale()
         finally:
             self._synchronizacja_ustawien = False
 
@@ -1146,13 +1160,16 @@ class OknoGlowne(FluentWidget):
             self.karta_zaawansowane.odswiez_podsumowanie(
                 self._prog, self._uzyj_side, self._scalaj_przerwy
             )
+            self._zapisz_ustawienia_trwale()
         finally:
             self._synchronizacja_ustawien = False
 
-    def _ustaw_folder_wyjsciowy(self, sciezka):
+    def _ustaw_folder_wyjsciowy(self, sciezka, zapisz=True):
         self._folder_wyjsciowy = os.path.normpath(sciezka.strip()) if sciezka.strip() else ""
         if hasattr(self, "karta_ust_wyjscie"):
             self.karta_ust_wyjscie.setContent(self._folder_wyjsciowy or "(nie wybrano)")
+        if zapisz:
+            self._zapisz_ustawienia_trwale()
 
     # --- Obsługa źródeł w trybie standardowym ---
 
@@ -1957,17 +1974,36 @@ class OknoGlowne(FluentWidget):
     def _startuj_watek(self, tryb, parametry):
         self.przetwarzanie_aktywne = True
         self._przerywanie_w_toku = False
+        self._postep_maksimum = 0
+        self._aktywny_tryb_analizy = tryb
         self._ustaw_stan_przetwarzania(True)
         self._otworz_dymek_postepu(tryb)
 
         self.watek_roboczy = WatekPrzetwarzania(self.silnik, tryb, parametry, parent=self)
         self.watek_roboczy.log_signal.connect(self.dopisz_log)
+        self.watek_roboczy.postep_signal.connect(self._aktualizuj_postep_dymka)
         self.watek_roboczy.status_signal.connect(self._ustaw_status_roboczy)
         self.watek_roboczy.status_kolejki_signal.connect(self._aktualizuj_status_pozycji_kolejki)
         self.watek_roboczy.zakonczono_signal.connect(self._po_zakonczeniu_pracy)
         self.watek_roboczy.przerwano_signal.connect(self._po_przerwaniu_pracy)
         self.watek_roboczy.blad_signal.connect(self._po_bledzie_pracy)
         self.watek_roboczy.start()
+
+    def _aktualizuj_postep_dymka(self, wartosc, maksimum):
+        if maksimum > 0:
+            self._postep_maksimum = maksimum
+        if self._postep_maksimum <= 0 or self.dymek_postepu is None:
+            return
+        procent = min(100, max(0, int(round(100 * wartosc / self._postep_maksimum))))
+        baza = (
+            "Przetwarzanie kolejki"
+            if self._aktywny_tryb_analizy == "kolejka"
+            else "Analizowanie nagrania"
+        )
+        try:
+            self.dymek_postepu.ustaw_tytul(f"{baza} ({procent}%)...")
+        except RuntimeError:
+            self.dymek_postepu = None
 
     def _ustaw_stan_przetwarzania(self, aktywne):
         wlaczone = not aktywne
@@ -1981,14 +2017,26 @@ class OknoGlowne(FluentWidget):
             self.btn_wyczysc_date_kolejki,
             self.karta_std_zrodlo,
             self.karta_kol_form,
+            self.seg_std_zrodlo,
+            self.edit_std_folder,
             self.btn_std_folder,
             self.btn_std_pliki,
             self.btn_std_wyczysc,
+            self.seg_std_bed,
+            self.combo_std_bed,
+            self.edit_std_custom_bed,
             self.btn_std_custom_bed,
+            self.edit_std_custom_sufiks,
+            self.edit_std_brak_sufiks,
             self.karta_ust_wyjscie,
             self.btn_kol_pliki,
             self.btn_kol_wyczysc_pliki,
+            self.seg_kol_bed,
+            self.combo_kol_bed,
+            self.edit_kol_custom_bed,
             self.btn_kol_custom_bed,
+            self.edit_kol_custom_sufiks,
+            self.edit_kol_brak_sufiks,
             self.btn_dodaj_do_kolejki,
             self.btn_kol_gora,
             self.btn_kol_dol,
@@ -1996,6 +2044,9 @@ class OknoGlowne(FluentWidget):
             self.btn_kol_wyczysc,
             self.btn_zapisz_nowego_beda,
             self.karta_ust_reset,
+            self.karta_zaawansowane.spin_prog,
+            self.karta_zaawansowane.sw_side,
+            self.karta_zaawansowane.sw_scalaj,
         ):
             widget.setEnabled(wlaczone)
 
@@ -2185,6 +2236,20 @@ class OknoGlowne(FluentWidget):
         self._ukryj_wszystkie_overlaye()
         event.ignore()
 
+    def _zatrzymaj_watek_przy_zamknieciu(self):
+        watek = self.watek_roboczy
+        if watek is None:
+            return
+        watek.blockSignals(True)
+        watek.przerwij()
+        if watek.isRunning():
+            watek.wait(2500)
+        if watek.isRunning():
+            watek.setParent(None)
+            watek.terminate()
+            watek.wait(1000)
+        self.watek_roboczy = None
+
     def closeEvent(self, event):
         if self.przetwarzanie_aktywne:
             zgoda = self._zapytaj_tak_nie(
@@ -2197,6 +2262,7 @@ class OknoGlowne(FluentWidget):
             if not zgoda:
                 event.ignore()
                 return
+            self._zatrzymaj_watek_przy_zamknieciu()
         event.accept()
 
 

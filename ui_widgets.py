@@ -507,6 +507,40 @@ class _KlikalnyNaglowek(QWidget):
         super().mouseReleaseEvent(event)
 
 
+class PoleLiczbowe(DoubleSpinBox):
+    """DoubleSpinBox odporny na błąd Qt 6.12 zwężający wewnętrzny QLineEdit do 1 px przy QSS + NoButtons."""
+
+    def _dopasuj_pole_tekstu(self):
+        le = self.lineEdit()
+        if le is None or self.width() <= 20:
+            return
+        up_btn = getattr(self, "upButton", None)
+        if up_btn is not None and up_btn.isVisible():
+            prawy = up_btn.x() - 4 if up_btn.x() > 24 else self.width() - 75
+        else:
+            prawy = self.width() - 10
+        szer = max(24, prawy - 10)
+        wys = max(16, self.height() - 4)
+        if le.geometry().x() != 10 or le.geometry().width() != szer or le.geometry().height() != wys:
+            le.setGeometry(10, 2, szer, wys)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._dopasuj_pole_tekstu()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._dopasuj_pole_tekstu)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        self._dopasuj_pole_tekstu()
+
+    def paintEvent(self, event):
+        self._dopasuj_pole_tekstu()
+        super().paintEvent(event)
+
+
 class UstawieniaZaawansowaneCard(CardWidget):
     """Domyślnie zwinięta karta łącząca parametry detekcji oraz podgląd logów analizy."""
 
@@ -579,12 +613,12 @@ class UstawieniaZaawansowaneCard(CardWidget):
         wiersz_param_1 = QHBoxLayout()
         wiersz_param_1.setSpacing(16)
         wiersz_param_1.addWidget(BodyLabel("Próg podobieństwa:", self.tresc))
-        self.spin_prog = DoubleSpinBox(self.tresc)
+        self.spin_prog = PoleLiczbowe(self.tresc)
         self.spin_prog.setRange(0.05, 0.95)
         self.spin_prog.setSingleStep(0.05)
         self.spin_prog.setDecimals(2)
         self.spin_prog.setValue(prog)
-        self.spin_prog.setFixedWidth(120)
+        self.spin_prog.setFixedWidth(150)
         self.spin_prog.valueChanged.connect(on_prog)
         wiersz_param_1.addWidget(self.spin_prog)
         wiersz_param_1.addSpacing(12)
@@ -804,6 +838,10 @@ class DymekPostepuAnalizy(StateToolTip):
         self.closeButton.move(self.width() - 24, 20)
         if self.parent() is not None:
             self.move(self.parent().width() - self.width() - 24, 46)
+
+    def ustaw_tytul(self, tytul):
+        self.setTitle(tytul)
+        self.dopasuj_rozmiar_i_pozycje()
 
     def ustaw_tresc(self, tresc):
         skrot = tresc if len(tresc) <= 46 else tresc[:43] + "..."
