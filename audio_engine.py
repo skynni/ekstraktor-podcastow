@@ -87,6 +87,7 @@ ZAREZERWOWANE_SKROTY_SYSTEMOWE = {
     "Alt+F4",
     "Alt+Tab",
 }
+_POLSKIE_LITERY_ALTGR = {"A", "C", "E", "L", "N", "O", "S", "X", "Z"}
 
 _KLAWISZE_FUNKCYJNE_BEZ_MODYFIKATORA = {
     "Esc",
@@ -353,6 +354,13 @@ def waliduj_skrot(klucz_akcji, sekwencja, aktualne_skroty):
     czesci = norm.split("+")
     klawisz = czesci[-1]
     modyfikatory = set(czesci[:-1])
+
+    if {"Ctrl", "Alt"}.issubset(modyfikatory) and klawisz in _POLSKIE_LITERY_ALTGR:
+        return (
+            False,
+            f"Skrót '{formatuj_skrot_do_wyswietlenia(norm)}' koliduje z wpisywaniem polskich znaków (prawy Alt / AltGr).",
+        )
+
     ma_ctrl_lub_alt = bool(modyfikatory & {"Ctrl", "Alt"})
     jest_lokalny = klucz_akcji in SKROTY_LOKALNE_TABELI
 
@@ -419,21 +427,27 @@ def wczytaj_ustawienia_ui():
             domyslne["scalaj_przerwy"] = dane["scalaj_przerwy"]
         zapisane_skroty = dane.get("skroty")
         if isinstance(zapisane_skroty, dict):
-            wynik_skrotow = dict(DOMYSLNE_SKROTY)
+            wynik_skrotow = {}
             uzyte = set()
+            # Najpierw wczytaj jawnie zapisane wartości, a brakujące uzupełnij domyślnymi bez kolizji
             for klucz in DOMYSLNE_SKROTY:
-                if klucz not in zapisane_skroty or not isinstance(zapisane_skroty[klucz], str):
-                    if wynik_skrotow[klucz]:
-                        uzyte.add(normalizuj_skrot(wynik_skrotow[klucz]))
-                    continue
-                kandydat = normalizuj_skrot(zapisane_skroty[klucz])
-                if not kandydat:
-                    wynik_skrotow[klucz] = ""
-                    continue
-                poprawny, _ = waliduj_skrot(klucz, kandydat, {k: v for k, v in wynik_skrotow.items() if k != klucz and normalizuj_skrot(v) in uzyte})
-                if poprawny and kandydat not in uzyte:
-                    wynik_skrotow[klucz] = kandydat
-                    uzyte.add(kandydat)
+                if klucz in zapisane_skroty and isinstance(zapisane_skroty[klucz], str):
+                    kandydat = normalizuj_skrot(zapisane_skroty[klucz])
+                    if not kandydat:
+                        wynik_skrotow[klucz] = ""
+                        continue
+                    poprawny, _ = waliduj_skrot(klucz, kandydat, wynik_skrotow)
+                    if poprawny and kandydat not in uzyte:
+                        wynik_skrotow[klucz] = kandydat
+                        uzyte.add(kandydat)
+            for klucz, dom in DOMYSLNE_SKROTY.items():
+                if klucz not in wynik_skrotow:
+                    dom_norm = normalizuj_skrot(dom)
+                    if dom_norm and dom_norm not in uzyte:
+                        wynik_skrotow[klucz] = dom_norm
+                        uzyte.add(dom_norm)
+                    else:
+                        wynik_skrotow[klucz] = ""
             domyslne["skroty"] = wynik_skrotow
     except Exception:
         pass
