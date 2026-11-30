@@ -12,6 +12,7 @@ if hasattr(sys.stderr, "reconfigure"):
 
 KATALOG_PROJEKTU = Path(__file__).resolve().parent
 SKRYPT_GLOWNY = KATALOG_PROJEKTU / "Ekstraktor_podcastow.py"
+IKONA_APLIKACJI = KATALOG_PROJEKTU / "app_icon.ico"
 NAZWA_APLIKACJI = "Ekstraktor_podcastow"
 KATALOG_DIST = KATALOG_PROJEKTU / "dist" / NAZWA_APLIKACJI
 KATALOG_RELEASE = KATALOG_PROJEKTU / "release"
@@ -94,8 +95,11 @@ def uruchom_pyinstaller():
         "PySide6.Qt3DCore",
         "--exclude-module",
         "PySide6.QtMultimedia",
-        str(SKRYPT_GLOWNY),
     ]
+    if IKONA_APLIKACJI.is_file():
+        polecenie.extend(["--icon", str(IKONA_APLIKACJI)])
+        polecenie.extend(["--add-data", f"{IKONA_APLIKACJI};."])
+    polecenie.append(str(SKRYPT_GLOWNY))
     print("Uruchamianie PyInstaller...")
     subprocess.run(polecenie, cwd=KATALOG_PROJEKTU, check=True)
 
@@ -104,12 +108,15 @@ def skopiuj_zasoby_portable():
     if not KATALOG_DIST.is_dir():
         raise FileNotFoundError(f"Nie znaleziono katalogu wynikowego: {KATALOG_DIST}")
 
-    # 1. Domyślne pliki bedów obok pliku .exe
+    # 1. Domyślne pliki bedów i ikona obok pliku .exe
     for nazwa in DOMYSLNE_PLIKI_BEDOW:
         zrodlo = KATALOG_PROJEKTU / nazwa
         if zrodlo.is_file():
             shutil.copy2(zrodlo, KATALOG_DIST / nazwa)
             print(f"Skopiowano bed: {nazwa}")
+    if IKONA_APLIKACJI.is_file():
+        shutil.copy2(IKONA_APLIKACJI, KATALOG_DIST / IKONA_APLIKACJI.name)
+        print(f"Skopiowano ikonę: {IKONA_APLIKACJI.name}")
 
     # 2. Puste foldery robocze nagrania/ i wyniki/
     (KATALOG_DIST / "nagrania").mkdir(exist_ok=True)
