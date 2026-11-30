@@ -35,6 +35,8 @@ from inaSpeechSegmenter import Segmenter
 from pydub import AudioSegment
 
 # Domyślne bedy: nazwa -> {"plik": nazwa_lub_sciezka, "sufiks": sufiks, "domyslne": True}
+WERSJA_APLIKACJI = "2.0.0"
+NAZWA_IKONY_APLIKACJI = "app_icon.ico"
 DOMYSLNY_BED = "Pasmo popołudniowe"
 DOMYSLNE_BEDY = {
     "Pasmo poranne": {"plik": "BED Poranek.mp3", "sufiks": "_POR", "domyslne": True},
@@ -195,10 +197,24 @@ def sciezka_zapisanego_beda(bedy, nazwa_beda):
     return info["plik"]
 
 
+def znajdz_ikone_aplikacji():
+    kandydaci = [os.path.join(KATALOG_SKRYPTU, NAZWA_IKONY_APLIKACJI)]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        kandydaci.append(os.path.join(meipass, NAZWA_IKONY_APLIKACJI))
+    for sciezka in kandydaci:
+        if os.path.isfile(sciezka):
+            return sciezka
+    return None
+
+
 def wczytaj_ustawienia_ui():
     domyslne = {
         "motyw": "auto",
         "folder_wyjsciowy": DOMYSLNY_FOLDER_WYJSCIOWY,
+        "folder_wejsciowy": DOMYSLNY_FOLDER_WEJSCIOWY,
+        "ostatni_katalog": DOMYSLNY_FOLDER_WEJSCIOWY,
+        "ostatni_bed": DOMYSLNY_BED,
         "prog": DOMYSLNY_PROG,
         "uzyj_side": DOMYSLNY_SIDE,
         "scalaj_przerwy": DOMYSLNE_SCALANIE_PRZERW,
@@ -212,9 +228,13 @@ def wczytaj_ustawienia_ui():
             return domyslne
         if dane.get("motyw") in ("auto", "light", "dark"):
             domyslne["motyw"] = dane["motyw"]
-        folder = dane.get("folder_wyjsciowy")
-        if isinstance(folder, str) and folder.strip():
-            domyslne["folder_wyjsciowy"] = os.path.normpath(folder.strip())
+        for klucz_kat in ("folder_wyjsciowy", "folder_wejsciowy", "ostatni_katalog"):
+            wart = dane.get(klucz_kat)
+            if isinstance(wart, str) and wart.strip():
+                domyslne[klucz_kat] = os.path.normpath(wart.strip())
+        ostatni_bed = dane.get("ostatni_bed")
+        if isinstance(ostatni_bed, str) and ostatni_bed.strip():
+            domyslne["ostatni_bed"] = ostatni_bed.strip()
         prog = dane.get("prog")
         if isinstance(prog, (int, float)) and not isinstance(prog, bool):
             domyslne["prog"] = round(min(0.95, max(0.05, float(prog))), 2)
@@ -476,6 +496,62 @@ def otworz_folder(sciezka):
         subprocess.Popen(["open", sciezka])
     else:
         subprocess.Popen(["xdg-open", sciezka])
+
+
+def otworz_plik(sciezka):
+    if not sciezka or not os.path.isfile(sciezka):
+        return False
+    if sys.platform == "win32":
+        os.startfile(sciezka)
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", sciezka])
+    else:
+        subprocess.Popen(["xdg-open", sciezka])
+    return True
+
+
+_WZORCE_DATY_W_NAZWIE = (
+    # YYYY-MM-DD, YYYY.MM.DD, YYYY_MM_DD
+    (re.compile(r"(?<!\d)(20\d{2})[-._](0[1-9]|1[0-2])[-._](0[1-9]|[12]\d|3[01])(?!\d)"), "ymd"),
+    # DD-MM-YYYY, DD.MM.YYYY, DD_MM_YYYY
+    (re.compile(r"(?<!\d)(0[1-9]|[12]\d|3[01])[-._](0[1-9]|1[0-2])[-._](20\d{2})(?!\d)"), "dmy"),
+    # YYYYMMDD
+    (re.compile(r"(?<!\d)(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)"), "ymd"),
+    # DDMMYYYY
+    (re.compile(r"(?<!\d)(0[1-9]|[12]\d|3[01])(0[1-9]|1[0-2])(20\d{2})(?!\d)"), "dmy"),
+)
+
+
+def wykryj_date_z_nazwy(tekst):
+    """Próbuje odczytać poprawną datę kalendarzową z nazwy pliku (zwraca YYYY.MM.DD lub None)."""
+    if not tekst:
+        return None
+    kandydaci = [os.path.basename(str(tekst).replace("\\", "/")), str(tekst)]
+    for fragment in kandydaci:
+        for wzorzec, uklad in _WZORCE_DATY_W_NAZWIE:
+            for dopasowanie in wzorzec.finditer(fragment):
+                g1, g2, g3 = (int(dopasowanie.group(1)), int(dopasowanie.group(2)), int(dopasowanie.group(3)))
+                rok, miesiac, dzien = (g1, g2, g3) if uklad == "ymd" else (g3, g2, g1)
+                try:
+                    data = datetime(rok, miesiac, dzien)
+                    return data.strftime("%Y.%m.%d")
+                except ValueError:
+                    continue
+    return None
+
+
+def ustal_date_pliku(zrodlo_info):
+    """Wyznacza datę nagrania: najpierw z nazwy pliku lub archiwum ZIP, w razie braku z mtime."""
+    z_nazwy = wykryj_date_z_nazwy(zrodlo_info.get("nazwa"))
+    if z_nazwy:
+        return z_nazwy, "nazwa"
+    zip_zrodlo = zrodlo_info.get("zip_zrodlo")
+    if zip_zrodlo:
+        z_zipa = wykryj_date_z_nazwy(os.path.basename(zip_zrodlo))
+        if z_zipa:
+            return z_zipa, "zip"
+    czas_modyfikacji = os.path.getmtime(zrodlo_info["sciezka"])
+    return datetime.fromtimestamp(czas_modyfikacji).strftime("%Y.%m.%d"), "mtime"
 
 
 def znajdz_reapera():
@@ -1113,8 +1189,9 @@ class SilnikAudio:
                 for p in posortowane
             ]
 
-        czas_modyfikacji = os.path.getmtime(elementy[0]["sciezka"])
-        data_pliku = datetime.fromtimestamp(czas_modyfikacji).strftime("%Y.%m.%d")
+        data_pliku, zrodlo_daty = ustal_date_pliku(elementy[0])
+        if zrodlo_daty in ("nazwa", "zip"):
+            loguj(f"  Wykryto datę z nazwy pliku: {data_pliku}")
         polaczona_mowa = AudioSegment.empty()
         wycinki_reaper = []
         tryb_bez_beda = wzorzec_beda is None
