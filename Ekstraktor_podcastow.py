@@ -5,8 +5,8 @@ import subprocess
 import multiprocessing
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QIcon
+from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -63,14 +63,20 @@ from audio_engine import (
     DOMYSLNY_SIDE,
     DOMYSLNY_SUFIKS_BRAK_BEDA,
     DOMYSLNE_SCALANIE_PRZERW,
+    DOMYSLNE_SKROTY,
+    ETYKIETY_SKROTOW,
     KATALOG_SKRYPTU,
     PLIK_KONFIGURACJI,
     QT_FILTR_AUDIO,
     QT_FILTR_WEJSCIE,
     ROZSZERZENIA_WEJSCIOWE,
+    SKROTY_LOKALNE_TABELI,
     SilnikAudio,
     WERSJA_APLIKACJI,
+    czy_dostepny_ffmpeg,
+    formatuj_skrot_do_wyswietlenia,
     formatuj_wybrane_pliki,
+    normalizuj_skrot,
     odmien_pliki,
     otworz_folder,
     otworz_plik,
@@ -78,10 +84,11 @@ from audio_engine import (
     unikalna_sciezka_wyjsciowa,
     utworz_projekt_reaper,
     waliduj_pliki_wejsciowe,
+    waliduj_skrot,
     waliduj_sufiks,
     wczytaj_bedy,
     wczytaj_ustawienia_ui,
-    wykryj_date_z_nazwy,
+    wykryj_date_z_pliku_bez_rozpakowywania,
     zapisz_bedy_do_pliku,
     zapisz_ustawienia_ui,
     znajdz_ikone_aplikacji,
@@ -90,6 +97,7 @@ from audio_engine import (
 from ui_widgets import (
     DropZoneWidget,
     DymekPostepuAnalizy,
+    KartaSkrotowKlawiszowych,
     KartaZUpuszczaniem,
     OknoParametrowDialog,
     OknoZakonczeniaDialog,
@@ -178,6 +186,9 @@ class OknoGlowne(FluentWidget):
         self._scalaj_przerwy = self.ustawienia_ui.get(
             "scalaj_przerwy", DOMYSLNE_SCALANIE_PRZERW
         )
+        self._skroty = dict(self.ustawienia_ui.get("skroty", DOMYSLNE_SKROTY))
+        self._obiekty_skrotow = []
+        self._nagrywanie_skrotu = False
 
         self._zastosuj_motyw(self.ustawienia_ui.get("motyw", "auto"), zapisz=False)
         setThemeColor("#0078D4")
@@ -191,6 +202,7 @@ class OknoGlowne(FluentWidget):
         self._odswiez_licznik_folderu_standard()
         self._odswiez_podglad_nazwy_std()
         self._odswiez_podglad_nazwy_kol()
+        self._zastosuj_skroty_klawiszowe()
         self._wycentruj_na_ekranie()
 
         if self._blad_konfiguracji:
@@ -198,6 +210,124 @@ class OknoGlowne(FluentWidget):
                 f"OSTRZEŻENIE: Nie udało się wczytać {PLIK_KONFIGURACJI}: {self._blad_konfiguracji}"
             )
             QTimer.singleShot(250, self._pokaz_ostrzezenie_konfiguracji)
+
+        if not czy_dostepny_ffmpeg():
+            self.dopisz_log(
+                "OSTRZEŻENIE: Nie wykryto programu FFmpeg (w folderze bin/ ani w systemowym PATH)."
+            )
+            QTimer.singleShot(350, self._pokaz_ostrzezenie_ffmpeg)
+
+    def _zastosuj_skroty_klawiszowe(self):
+        for skrot in self._obiekty_skrotow:
+            skrot.setEnabled(False)
+            skrot.deleteLater()
+        self._obiekty_skrotow.clear()
+
+        mapa_akcji = {
+            "start": (self, Qt.ShortcutContext.WindowShortcut, self._skrot_uruchom),
+            "przerwij_lub_wroc": (self, Qt.ShortcutContext.WindowShortcut, self._skrot_escape),
+            "usun_z_kolejki": (
+                self.tabela_kolejki,
+                Qt.ShortcutContext.WidgetWithChildrenShortcut,
+                self.usun_z_kolejki,
+            ),
+            "otworz_wyniki": (self, Qt.ShortcutContext.WindowShortcut, self.otworz_folder_wynikow),
+            "otworz_ustawienia": (self, Qt.ShortcutContext.WindowShortcut, self.przelacz_ustawienia),
+            "przelacz_tryb": (self, Qt.ShortcutContext.WindowShortcut, self._skrot_przelacz_tryb),
+        }
+
+        for klucz, (rodzic, kontekst, callback) in mapa_akcji.items():
+            seq = normalizuj_skrot(self._skroty.get(klucz, ""))
+            if not seq:
+                continue
+            warianty = [seq]
+            if seq == "Return" or seq.endswith("+Return"):
+                warianty.append(seq[:-6] + "Enter")
+            for wariant in warianty:
+                sc = QShortcut(QKeySequence(wariant), rodzic, context=kontekst)
+                sc.setEnabled(not self._nagrywanie_skrotu)
+                sc.activated.connect(callback)
+                self._obiekty_skrotow.append(sc)
+
+        self._odswiez_podpowiedzi_skrotow_przyciskow()
+
+    def _odswiez_podpowiedzi_skrotow_przyciskow(self):
+        if hasattr(self, "btn_folder_wynikow"):
+            sk = self._skroty.get("otworz_wyniki", "")
+            dopisek = f" ({formatuj_skrot_do_wyswietlenia(sk)})" if sk else ""
+            self.btn_folder_wynikow.setToolTip(f"Otwórz folder wyników{dopisek}")
+        if hasattr(self, "btn_ustawienia"):
+            sk = self._skroty.get("otworz_ustawienia", "")
+            dopisek = f" ({formatuj_skrot_do_wyswietlenia(sk)})" if sk else ""
+            self.btn_ustawienia.setToolTip(f"Ustawienia{dopisek}")
+
+    def _ustaw_pauze_skrotow(self, pauza):
+        self._nagrywanie_skrotu = bool(pauza)
+        for skrot in self._obiekty_skrotow:
+            skrot.setEnabled(not self._nagrywanie_skrotu)
+
+    def _zmien_skrot_klawiszowy(self, klucz, nowa_sekwencja):
+        norm = normalizuj_skrot(nowa_sekwencja)
+        poprzedni = normalizuj_skrot(self._skroty.get(klucz, ""))
+        if norm == poprzedni:
+            self.karta_skrotow.odswiez_skroty(self._skroty)
+            return
+
+        poprawny, blad = waliduj_skrot(klucz, norm, self._skroty)
+        if not poprawny:
+            self.karta_skrotow.odswiez_skroty(self._skroty)
+            self._pokaz_ostrzezenie("Nie można przypisać skrótu", blad)
+            return
+
+        self._skroty[klucz] = norm
+        self._zapisz_ustawienia_trwale()
+        self._zastosuj_skroty_klawiszowe()
+        self.karta_skrotow.odswiez_skroty(self._skroty)
+
+        nazwa_akcji = ETYKIETY_SKROTOW.get(klucz, klucz)
+        if norm:
+            self._pokaz_sukces(
+                "Zapisano skrót",
+                f"{nazwa_akcji}: {formatuj_skrot_do_wyswietlenia(norm)}",
+            )
+        else:
+            self._pokaz_info("Wyłączono skrót", f"Usunięto skrót dla: {nazwa_akcji}.")
+
+    def _resetuj_skroty_klawiszowe(self):
+        self._skroty = dict(DOMYSLNE_SKROTY)
+        self._zapisz_ustawienia_trwale()
+        self._zastosuj_skroty_klawiszowe()
+        self.karta_skrotow.odswiez_skroty(self._skroty)
+        self._pokaz_sukces("Przywrócono domyślne", "Przywrócono domyślne skróty klawiszowe.")
+
+    def _skrot_uruchom(self):
+        if self.przetwarzanie_aktywne:
+            return
+        if self.stackedWidget.currentWidget() is self.widok_roboczy:
+            self._uruchom_aktywny_tryb()
+
+    def _skrot_escape(self):
+        if self.stackedWidget.currentWidget() is self.strona_ustawien:
+            self.przelacz_ustawienia()
+        elif self.przetwarzanie_aktywne:
+            self.przerwij_analize()
+
+    def _skrot_przelacz_tryb(self):
+        if self.przetwarzanie_aktywne:
+            return
+        if self.stackedWidget.currentWidget() is self.widok_roboczy:
+            self._ustaw_tryb_kolejki(not self.sw_tryb_kolejki.isChecked())
+
+    def _pokaz_ostrzezenie_ffmpeg(self):
+        InfoBar.warning(
+            title="Nie wykryto FFmpeg",
+            content="Brak ffmpeg.exe (w folderze bin/ lub w PATH). Przetwarzanie plików audio może się nie powieść.",
+            orient=Qt.Orientation.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.TOP,
+            duration=8000,
+            parent=self,
+        )
 
     def _wycentruj_na_ekranie(self):
         ekran = QApplication.primaryScreen()
@@ -495,6 +625,18 @@ class OknoGlowne(FluentWidget):
         if self.watek_roboczy is not None:
             self.watek_roboczy.przerwij()
         self._ustaw_status_roboczy("Przerywanie analizy...")
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.Type.ActivationChange
+            and self.isActiveWindow()
+            and not getattr(self, "przetwarzanie_aktywne", False)
+            and hasattr(self, "seg_std_zrodlo")
+        ):
+            self._odswiez_licznik_folderu_standard()
+            self._odswiez_podglad_nazwy_kol()
+            self._odswiez_podpowiedzi_wynikow_kolejki()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1075,12 +1217,23 @@ class OknoGlowne(FluentWidget):
         self.tabela_bedow.setColumnWidth(0, 185)
         self.tabela_bedow.setColumnWidth(1, 90)
         self.tabela_bedow.setColumnWidth(3, 90)
-        self.tabela_bedow.setColumnWidth(4, 50)
+        self.tabela_bedow.setColumnWidth(4, 84)
 
         ukl_lista.addWidget(self.tabela_bedow)
         uklad.addWidget(karta_lista)
 
-        # 3. Wygląd
+        # 3. Skróty klawiszowe (pod zarządzaniem bedami)
+        self.karta_skrotow = KartaSkrotowKlawiszowych(
+            skroty=self._skroty,
+            on_zmiana_skrotu=self._zmien_skrot_klawiszowy,
+            on_reset_skrotow=self._resetuj_skroty_klawiszowe,
+            parent=self.strona_ustawien,
+        )
+        self.karta_skrotow.zmieniono_rozwiniecie.connect(self._przy_rozwinieciu_skrotow)
+        self.karta_skrotow.nagrywanie_aktywne.connect(self._ustaw_pauze_skrotow)
+        uklad.addWidget(self.karta_skrotow)
+
+        # 4. Wygląd
         grupa_wyglad = SettingCardGroup("Wygląd", self.strona_ustawien)
         karta_motyw = SettingCard(
             FluentIcon.BRUSH,
@@ -1191,6 +1344,13 @@ class OknoGlowne(FluentWidget):
 
     # --- Synchronizacja ustawień i motywu ---
 
+    def _przy_rozwinieciu_skrotow(self, rozwiniete):
+        if rozwiniete:
+            QTimer.singleShot(
+                30,
+                lambda: self.scroll_ustawien.ensureWidgetVisible(self.karta_skrotow),
+            )
+
     def _przy_rozwinieciu_zaawansowanych(self, rozwiniete):
         if rozwiniete:
             QTimer.singleShot(
@@ -1235,6 +1395,7 @@ class OknoGlowne(FluentWidget):
         self.ustawienia_ui["prog"] = self._prog
         self.ustawienia_ui["uzyj_side"] = self._uzyj_side
         self.ustawienia_ui["scalaj_przerwy"] = self._scalaj_przerwy
+        self.ustawienia_ui["skroty"] = dict(self._skroty)
         zapisz_ustawienia_ui(self.ustawienia_ui)
 
     def otworz_folder_wynikow(self):
@@ -1302,6 +1463,7 @@ class OknoGlowne(FluentWidget):
             self._zapisz_ustawienia_trwale()
         self._odswiez_podglad_nazwy_std()
         self._odswiez_podglad_nazwy_kol()
+        self._odswiez_podpowiedzi_wynikow_kolejki()
 
     # --- Podgląd nazwy pliku wynikowego ---
 
@@ -1335,41 +1497,37 @@ class OknoGlowne(FluentWidget):
             return None
         return None
 
-    def _oblicz_podglad_nazwy(self, data_reczna, pierwszy_plik, sufiks):
+    def _oblicz_podglad_nazwy(self, data_reczna, pierwszy_plik, sufiks, zajete_sciezki=None):
         poprawny, _ = waliduj_sufiks(sufiks)
         if not poprawny:
-            return "Wynik: niepoprawny sufiks", "Sufiks zawiera niedozwolone znaki nazwy pliku."
+            return "Wynik: niepoprawny sufiks", "Sufiks zawiera niedozwolone znaki nazwy pliku.", None
 
         if data_reczna:
             data_str = data_reczna
             zrodlo_opisu = "data ustawiona ręcznie"
         elif pierwszy_plik and os.path.isfile(pierwszy_plik):
-            z_nazwy = wykryj_date_z_nazwy(os.path.basename(pierwszy_plik))
-            if z_nazwy:
-                data_str = z_nazwy
-                zrodlo_opisu = f"data z nazwy pliku ({os.path.basename(pierwszy_plik)})"
+            wykryta, opis_zrodla = wykryj_date_z_pliku_bez_rozpakowywania(pierwszy_plik)
+            if wykryta:
+                data_str = wykryta
+                zrodlo_opisu = opis_zrodla
             else:
-                try:
-                    data_str = datetime.fromtimestamp(
-                        os.path.getmtime(pierwszy_plik)
-                    ).strftime("%Y.%m.%d")
-                    zrodlo_opisu = f"data modyfikacji pliku ({os.path.basename(pierwszy_plik)})"
-                except OSError:
-                    data_str = "RRRR.MM.DD"
-                    zrodlo_opisu = "data zostanie pobrana po wskazaniu nagrania"
+                data_str = "RRRR.MM.DD"
+                zrodlo_opisu = "data zostanie pobrana po wskazaniu nagrania"
         else:
             data_str = "RRRR.MM.DD"
             zrodlo_opisu = "data zostanie pobrana automatycznie po wskazaniu nagrania"
 
         if data_str != "RRRR.MM.DD" and self._folder_wyjsciowy:
-            pelna = unikalna_sciezka_wyjsciowa(self._folder_wyjsciowy, data_str, sufiks)
+            pelna = unikalna_sciezka_wyjsciowa(
+                self._folder_wyjsciowy, data_str, sufiks, zajete_sciezki
+            )
             nazwa_pliku = os.path.basename(pelna)
         else:
             nazwa_pliku = f"{data_str}{sufiks}.mp3"
             pelna = os.path.join(self._folder_wyjsciowy, nazwa_pliku) if self._folder_wyjsciowy else nazwa_pliku
 
         podpowiedz = f"Plik wynikowy: {pelna}\nŹródło daty: {zrodlo_opisu}"
-        return f"Wynik: {nazwa_pliku}", podpowiedz
+        return f"Wynik: {nazwa_pliku}", podpowiedz, pelna
 
     def _odswiez_podglad_nazwy_std(self):
         if not hasattr(self, "lbl_podglad_nazwy") or not hasattr(self, "picker_daty"):
@@ -1397,7 +1555,7 @@ class OknoGlowne(FluentWidget):
             self.standard_wybrane_pliki,
             sciezka_bedu=sciezka_bedu,
         )
-        tekst, podpowiedz = self._oblicz_podglad_nazwy(
+        tekst, podpowiedz, _pelna = self._oblicz_podglad_nazwy(
             self.picker_daty.pobierz_date_str(), pierwszy, sufiks
         )
         self.lbl_podglad_nazwy.setText(tekst)
@@ -1418,11 +1576,31 @@ class OknoGlowne(FluentWidget):
         pierwszy = self._pierwszy_plik_do_podgladu(
             "pliki", "", self.kolejka_wybrane_pliki
         )
-        tekst, podpowiedz = self._oblicz_podglad_nazwy(
+        tekst, podpowiedz, _pelna = self._oblicz_podglad_nazwy(
             self.picker_daty_kolejki.pobierz_date_str(), pierwszy, sufiks
         )
         self.lbl_kol_podglad_nazwy.setText(tekst)
         self.lbl_kol_podglad_nazwy.setToolTip(podpowiedz)
+
+    def _odswiez_podpowiedzi_wynikow_kolejki(self):
+        if not hasattr(self, "tabela_kolejki") or not self.kolejka:
+            return
+        zajete = set()
+        for idx, poz in enumerate(self.kolejka):
+            pliki = poz.get("pliki") or []
+            pierwszy = pliki[0] if pliki else None
+            _tekst, podpowiedz, pelna = self._oblicz_podglad_nazwy(
+                poz.get("niestandardowa_data"), pierwszy, poz.get("sufiks", ""), zajete
+            )
+            if pelna:
+                zajete.add(os.path.abspath(pelna))
+            for kol in (0, 2, 3, 5):
+                item = self.tabela_kolejki.item(idx, kol)
+                if item is not None:
+                    item.setToolTip(podpowiedz)
+            pliki_item = self.tabela_kolejki.item(idx, 1)
+            if pliki_item is not None:
+                pliki_item.setToolTip("\n".join(pliki) + f"\n\n{podpowiedz}")
 
     # --- Obsługa źródeł w trybie standardowym ---
 
@@ -1630,18 +1808,37 @@ class OknoGlowne(FluentWidget):
             sufiks_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.tabela_bedow.setItem(wiersz, 3, sufiks_item)
 
-            if jest_domyslny:
-                self.tabela_bedow.setCellWidget(wiersz, 4, QWidget())
-            else:
-                kontener = QWidget()
-                ukl = QHBoxLayout(kontener)
-                ukl.setContentsMargins(4, 2, 4, 2)
-                ukl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            kontener = QWidget()
+            kontener.setStyleSheet("QWidget { background: transparent; }")
+            ukl = QHBoxLayout(kontener)
+            ukl.setContentsMargins(4, 2, 4, 2)
+            ukl.setSpacing(2)
+            ukl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            btn_odsluchaj = TransparentToolButton(FluentIcon.PLAY, kontener)
+            btn_odsluchaj.setFixedSize(28, 28)
+            btn_odsluchaj.setToolTip(f"Odsłuchaj beda '{nazwa}'")
+            btn_odsluchaj.setEnabled(os.path.isfile(sciezka))
+            btn_odsluchaj.clicked.connect(lambda _checked=False, n=nazwa: self.odsluchaj_beda(n))
+            ukl.addWidget(btn_odsluchaj)
+
+            if not jest_domyslny:
                 btn_usun = TransparentToolButton(FluentIcon.DELETE, kontener)
+                btn_usun.setFixedSize(28, 28)
                 btn_usun.setToolTip(f"Usuń beda '{nazwa}'")
                 btn_usun.clicked.connect(lambda _checked=False, n=nazwa: self.usun_wlasnego_beda(n))
                 ukl.addWidget(btn_usun)
-                self.tabela_bedow.setCellWidget(wiersz, 4, kontener)
+
+            self.tabela_bedow.setCellWidget(wiersz, 4, kontener)
+
+    def odsluchaj_beda(self, nazwa):
+        if nazwa not in self.bedy:
+            return
+        sciezka = sciezka_zapisanego_beda(self.bedy, nazwa)
+        if not otworz_plik(sciezka):
+            self._pokaz_blad_toast(
+                "Brak pliku beda", f"Nie znaleziono pliku audio: {os.path.basename(sciezka)}"
+            )
 
     def _zapisz_bedy_bezpiecznie(self):
         if self._blad_konfiguracji and os.path.isfile(PLIK_KONFIGURACJI):
@@ -1915,10 +2112,12 @@ class OknoGlowne(FluentWidget):
         def przy_zmianie(_qdate, p=poz, pk=picker, btn=btn_wyczysc):
             p["niestandardowa_data"] = pk.pobierz_date_str()
             btn.setVisible(p["niestandardowa_data"] is not None)
+            self._odswiez_podpowiedzi_wynikow_kolejki()
 
         def przy_resecie(p=poz, btn=btn_wyczysc):
             p["niestandardowa_data"] = None
             btn.hide()
+            self._odswiez_podpowiedzi_wynikow_kolejki()
 
         picker.dateChanged.connect(przy_zmianie)
         picker.zresetowano.connect(przy_resecie)
@@ -1960,6 +2159,7 @@ class OknoGlowne(FluentWidget):
             self.tabela_kolejki.setItem(idx, 5, stat_item)
             self.tabela_kolejki.setRowHeight(idx, 42)
 
+        self._odswiez_podpowiedzi_wynikow_kolejki()
         if zaznacz_indeks is not None and 0 <= zaznacz_indeks < len(self.kolejka):
             self.tabela_kolejki.selectRow(zaznacz_indeks)
 
@@ -2071,6 +2271,10 @@ class OknoGlowne(FluentWidget):
         self._ustaw_prog(DOMYSLNY_PROG)
         self._ustaw_side(DOMYSLNY_SIDE)
         self._ustaw_scalanie(DOMYSLNE_SCALANIE_PRZERW)
+        self._skroty = dict(DOMYSLNE_SKROTY)
+        self._zastosuj_skroty_klawiszowe()
+        self.karta_skrotow.odswiez_skroty(self._skroty)
+        self._zapisz_ustawienia_trwale()
         self.picker_daty.reset()
 
         self.kolejka.clear()

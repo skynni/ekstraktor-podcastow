@@ -1,8 +1,8 @@
 import os
 import threading
 
-from PySide6.QtCore import QDate, QPoint, QRectF, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtCore import QDate, QEvent, QPoint, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -35,14 +35,18 @@ from qfluentwidgets import (
     ToolTipPosition,
     TransparentToolButton,
     isDarkTheme,
+    setCustomStyleSheet,
 )
 from qfluentwidgets.common.color import autoFallbackThemeColor
 from qfluentwidgets.components.date_time.calendar_view import CalendarView
 
 from audio_engine import (
     AnalizaPrzerwana,
+    DEFINICJE_SKROTOW,
     OPIS_PARAMETROW_DETEKCJI,
     ROZSZERZENIA_WEJSCIOWE,
+    formatuj_skrot_do_wyswietlenia,
+    normalizuj_skrot,
     odmien_pliki,
 )
 
@@ -700,6 +704,257 @@ class UstawieniaZaawansowaneCard(CardWidget):
         scalaj_txt = "Wł." if scalaj_przerwy else "Wył."
         self.lbl_podsumowanie.setText(
             f"Parametry detekcji (próg: {prog:.2f}, Side: {side_txt}, scalanie: {scalaj_txt}) oraz logi analizy"
+        )
+
+    def czy_rozwiniete(self):
+        return self._rozwiniete
+
+    def ustaw_rozwiniete(self, stan):
+        stan = bool(stan)
+        if self._rozwiniete == stan:
+            return
+        self._rozwiniete = stan
+        self.tresc.setVisible(stan)
+        self.btn_rozwin.setIcon(
+            FluentIcon.CHEVRON_DOWN_MED if stan else FluentIcon.CHEVRON_RIGHT_MED
+        )
+        self.zmieniono_rozwiniecie.emit(stan)
+
+    def przelacz(self):
+        self.ustaw_rozwiniete(not self._rozwiniete)
+
+
+class PrzyciskSkrotu(PushButton):
+    """Przycisk nagrywający pojedynczy skrót klawiszowy bez zakłócania skrótów aplikacji."""
+
+    skrot_nagrany = Signal(str)
+    nagrywanie_zmienione = Signal(bool)
+
+    _MODYFIKATORY_Tylko = {
+        Qt.Key.Key_Control,
+        Qt.Key.Key_Shift,
+        Qt.Key.Key_Alt,
+        Qt.Key.Key_AltGr,
+        Qt.Key.Key_Meta,
+        Qt.Key.Key_Super_L,
+        Qt.Key.Key_Super_R,
+    }
+
+    def __init__(self, sekwencja="", parent=None):
+        self._nagrywanie = False
+        self._sekwencja = normalizuj_skrot(sekwencja)
+        super().__init__(parent)
+        self.setFixedWidth(168)
+        self.setFixedHeight(32)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setProperty("nagrywanie", False)
+
+        jasny_qss = (
+            'PushButton[nagrywanie="true"] {'
+            "  border: 1.5px solid #0078D4;"
+            "  background-color: rgba(0, 120, 212, 0.10);"
+            "  color: #0067C0;"
+            "}"
+        )
+        ciemny_qss = (
+            'PushButton[nagrywanie="true"] {'
+            "  border: 1.5px solid #4CC2FF;"
+            "  background-color: rgba(76, 194, 255, 0.16);"
+            "  color: #4CC2FF;"
+            "}"
+        )
+        setCustomStyleSheet(self, jasny_qss, ciemny_qss)
+        self.clicked.connect(self._przelacz_nagrywanie)
+        self._odswiez_napis()
+
+    def ustaw_sekwencje(self, sekwencja):
+        self._sekwencja = normalizuj_skrot(sekwencja)
+        if not self._nagrywanie:
+            self._odswiez_napis()
+
+    def _odswiez_napis(self):
+        if self._nagrywanie:
+            self.setText("Naciśnij skrót...")
+        else:
+            self.setText(formatuj_skrot_do_wyswietlenia(self._sekwencja))
+
+    def _ustaw_stan_nagrywania(self, aktywne):
+        aktywne = bool(aktywne)
+        if self._nagrywanie == aktywne:
+            return
+        self._nagrywanie = aktywne
+        self.setProperty("nagrywanie", aktywne)
+        self.setStyle(QApplication.style())
+        self._odswiez_napis()
+        self.update()
+        self.nagrywanie_zmienione.emit(aktywne)
+
+    def _przelacz_nagrywanie(self):
+        if self._nagrywanie:
+            self._ustaw_stan_nagrywania(False)
+        else:
+            self.setFocus()
+            self._ustaw_stan_nagrywania(True)
+
+    def event(self, e):
+        if getattr(self, "_nagrywanie", False):
+            if e.type() == QEvent.Type.ShortcutOverride:
+                e.accept()
+                return True
+            if e.type() == QEvent.Type.KeyPress:
+                self.keyPressEvent(e)
+                return True
+        return super().event(e)
+
+    def keyPressEvent(self, event):
+        if not self._nagrywanie:
+            super().keyPressEvent(event)
+            return
+
+        klawisz = event.key()
+        if klawisz in self._MODYFIKATORY_Tylko or klawisz == Qt.Key.Key_unknown:
+            event.accept()
+            return
+
+        # Przechwyć dokładną kombinację (usuwając KeypadModifier, by numeryczny Enter działał spójnie)
+        modyfikatory = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+        if klawisz == Qt.Key.Key_Backtab:
+            klawisz = Qt.Key.Key_Tab
+        sekwencja = QKeySequence(modyfikatory | Qt.Key(klawisz)).toString(
+            QKeySequence.SequenceFormat.PortableText
+        )
+        norm = normalizuj_skrot(sekwencja)
+        self._ustaw_stan_nagrywania(False)
+        event.accept()
+        if norm:
+            self.skrot_nagrany.emit(norm)
+
+    def focusOutEvent(self, event):
+        if self._nagrywanie:
+            self._ustaw_stan_nagrywania(False)
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event):
+        if self._nagrywanie:
+            self._ustaw_stan_nagrywania(False)
+        super().hideEvent(event)
+
+
+class KartaSkrotowKlawiszowych(CardWidget):
+    """Rozwijana karta w Ustawieniach pozwalająca podglądać i dostosowywać skróty klawiszowe."""
+
+    zmieniono_rozwiniecie = Signal(bool)
+    nagrywanie_aktywne = Signal(bool)
+
+    def __init__(self, skroty, on_zmiana_skrotu, on_reset_skrotow, parent=None):
+        super().__init__(parent)
+        self._rozwiniete = False
+        self._on_zmiana_skrotu = on_zmiana_skrotu
+        self._przyciski = {}
+        self._przyciski_wyczysc = {}
+
+        uklad = QVBoxLayout(self)
+        uklad.setContentsMargins(18, 12, 18, 12)
+        uklad.setSpacing(0)
+
+        # Nagłówek (klikalny cały wiersz)
+        self.naglowek = _KlikalnyNaglowek(self)
+        ukl_nagl = QHBoxLayout(self.naglowek)
+        ukl_nagl.setContentsMargins(0, 2, 0, 2)
+        ukl_nagl.setSpacing(12)
+
+        ikona = IconWidget(FluentIcon.COMMAND_PROMPT, self.naglowek)
+        ikona.setFixedSize(18, 18)
+        ukl_nagl.addWidget(ikona)
+
+        kol_tytul = QVBoxLayout()
+        kol_tytul.setSpacing(2)
+        kol_tytul.addWidget(StrongBodyLabel("Skróty klawiszowe", self.naglowek))
+        self.lbl_podsumowanie = CaptionLabel("", self.naglowek)
+        self.lbl_podsumowanie.setWordWrap(True)
+        kol_tytul.addWidget(self.lbl_podsumowanie)
+        ukl_nagl.addLayout(kol_tytul, 1)
+
+        self.btn_rozwin = TransparentToolButton(FluentIcon.CHEVRON_RIGHT_MED, self.naglowek)
+        self.btn_rozwin.setToolTip("Rozwiń lub zwiń konfigurację skrótów klawiszowych")
+        self.btn_rozwin.clicked.connect(self.przelacz)
+        ukl_nagl.addWidget(self.btn_rozwin)
+
+        self.naglowek.kliknieto.connect(self.przelacz)
+        uklad.addWidget(self.naglowek)
+
+        # Zawartość rozwijana
+        self.tresc = QWidget(self)
+        ukl_tresc = QVBoxLayout(self.tresc)
+        ukl_tresc.setContentsMargins(0, 12, 0, 4)
+        ukl_tresc.setSpacing(10)
+
+        linia_gora = QFrame(self.tresc)
+        linia_gora.setFrameShape(QFrame.Shape.HLine)
+        linia_gora.setStyleSheet("QFrame { color: rgba(128, 128, 128, 0.22); max-height: 1px; }")
+        ukl_tresc.addWidget(linia_gora)
+
+        for klucz, etykieta, _domyslny, _lokalny in DEFINICJE_SKROTOW:
+            wiersz = QHBoxLayout()
+            wiersz.setSpacing(8)
+            lbl = BodyLabel(etykieta, self.tresc)
+            lbl.setWordWrap(True)
+            wiersz.addWidget(lbl, 1)
+
+            btn_skrot = PrzyciskSkrotu(skroty.get(klucz, ""), self.tresc)
+            btn_skrot.setToolTip("Kliknij, a następnie naciśnij nową kombinację klawiszy")
+            btn_skrot.skrot_nagrany.connect(
+                lambda seq, k=klucz: self._on_zmiana_skrotu(k, seq)
+            )
+            btn_skrot.nagrywanie_zmienione.connect(self.nagrywanie_aktywne.emit)
+            wiersz.addWidget(btn_skrot)
+
+            btn_wyczysc = TransparentToolButton(FluentIcon.CLOSE, self.tresc)
+            btn_wyczysc.setFixedSize(28, 28)
+            btn_wyczysc.setToolTip("Wyłącz ten skrót")
+            btn_wyczysc.clicked.connect(
+                lambda _checked=False, k=klucz: self._on_zmiana_skrotu(k, "")
+            )
+            wiersz.addWidget(btn_wyczysc)
+
+            self._przyciski[klucz] = btn_skrot
+            self._przyciski_wyczysc[klucz] = btn_wyczysc
+            ukl_tresc.addLayout(wiersz)
+
+        linia_dol = QFrame(self.tresc)
+        linia_dol.setFrameShape(QFrame.Shape.HLine)
+        linia_dol.setStyleSheet("QFrame { color: rgba(128, 128, 128, 0.22); max-height: 1px; }")
+        ukl_tresc.addWidget(linia_dol)
+
+        wiersz_stopka = QHBoxLayout()
+        lbl_hint = CaptionLabel(
+            "Kliknij wybrany skrót i naciśnij nową kombinację klawiszy. Duplikaty i skróty systemowe są blokowane.",
+            self.tresc,
+        )
+        lbl_hint.setWordWrap(True)
+        wiersz_stopka.addWidget(lbl_hint, 1)
+
+        self.btn_reset_skrotow = PushButton(FluentIcon.SYNC, "Przywróć domyślne", self.tresc)
+        self.btn_reset_skrotow.clicked.connect(on_reset_skrotow)
+        wiersz_stopka.addWidget(self.btn_reset_skrotow)
+        ukl_tresc.addLayout(wiersz_stopka)
+
+        self.tresc.setVisible(False)
+        uklad.addWidget(self.tresc)
+
+        self.odswiez_skroty(skroty)
+
+    def odswiez_skroty(self, skroty):
+        for klucz, btn in self._przyciski.items():
+            wart = normalizuj_skrot(skroty.get(klucz, ""))
+            btn.ustaw_sekwencje(wart)
+            self._przyciski_wyczysc[klucz].setEnabled(bool(wart))
+
+        start_txt = formatuj_skrot_do_wyswietlenia(skroty.get("start", ""))
+        esc_txt = formatuj_skrot_do_wyswietlenia(skroty.get("przerwij_lub_wroc", ""))
+        del_txt = formatuj_skrot_do_wyswietlenia(skroty.get("usun_z_kolejki", ""))
+        self.lbl_podsumowanie.setText(
+            f"Start: {start_txt}  |  Przerwij/Wróć: {esc_txt}  |  Usuń z kolejki: {del_txt}"
         )
 
     def czy_rozwiniete(self):
