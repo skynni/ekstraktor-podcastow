@@ -9,10 +9,12 @@ import shutil
 import zipfile
 import hashlib
 import tempfile
+import warnings
 import subprocess
 import webbrowser
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from aktualizator import ELEMENTY_UZYTKOWNIKA, NAZWA_EXE_APLIKACJI
@@ -22,6 +24,29 @@ if sys.stdout is None:
     sys.stdout = open(os.devnull, "w", encoding="utf-8")
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+_ORYGINALNY_POPEN = subprocess.Popen
+
+
+def _zainstaluj_ukrywanie_okien_cmd():
+    """Na Windows domyślnie ukrywa okna konsoli (ffmpeg/ffprobe) w trybie okienkowym."""
+    if sys.platform != "win32":
+        return
+    flaga_bez_okna = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    flaga_nowa_konsola = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+
+    class _PopenBezOkna(_ORYGINALNY_POPEN):
+        def __init__(self, *args, **kwargs):
+            flags = kwargs.get("creationflags", 0)
+            if not (flags & flaga_nowa_konsola):
+                kwargs["creationflags"] = flags | flaga_bez_okna
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = _PopenBezOkna
+
+
+# Musi wykonać się przed importem librosa, inaSpeechSegmenter i pydub (które importują Popen)
+_zainstaluj_ukrywanie_okien_cmd()
 
 if getattr(sys, "frozen", False):
     KATALOG_SKRYPTU = os.path.dirname(os.path.abspath(sys.executable))
@@ -35,10 +60,34 @@ if os.path.isdir(os.path.join(_KATALOG_MODELI_PORTABLE, "inaSpeechSegmenter")):
 
 import numpy as np
 import librosa
+import soundfile as sf
+import soxr
 from scipy.fft import next_fast_len
 from scipy.signal import resample_poly
 from inaSpeechSegmenter import Segmenter
+import inaSpeechSegmenter.segmenter as _ina_segmenter
 from pydub import AudioSegment
+
+
+def _podlacz_lokalne_modele_portable():
+    """Zapewnia wczytywanie lokalnych wag z models/inaSpeechSegmenter również w Keras 2."""
+    katalog_lokalny = os.path.join(_KATALOG_MODELI_PORTABLE, "inaSpeechSegmenter")
+    if not os.path.isdir(katalog_lokalny):
+        return
+    oryg_get_remote = getattr(_ina_segmenter, "get_remote", None)
+    if oryg_get_remote is None:
+        return
+
+    def _get_remote_portable(model_fname):
+        lokalny = os.path.join(katalog_lokalny, model_fname)
+        if os.path.isfile(lokalny):
+            return lokalny
+        return oryg_get_remote(model_fname)
+
+    _ina_segmenter.get_remote = _get_remote_portable
+
+
+_podlacz_lokalne_modele_portable()
 
 # Domyślne bedy: nazwa -> {"plik": nazwa_lub_sciezka, "sufiks": sufiks, "domyslne": True}
 WERSJA_APLIKACJI = "2.1.0"
@@ -74,6 +123,10 @@ DOMYSLNY_PROG = 0.35
 DOMYSLNY_SIDE = True
 DOMYSLNE_SCALANIE_PRZERW = True
 DOMYSLNY_SUFIKS_BRAK_BEDA = "_MOWA"
+BATCH_SIZE_SEGMENTERA = 512
+STRIDE_SEGMENTERA = 4  # Ocena okna 680 ms co 80 ms (88% nakładania) + interpolacja do 20 ms przed Viterbim
+BITRATE_EKSPORTU_MP3 = "128k"
+POZIOM_KOMPRESJI_LAME = "7"
 
 DEFINICJE_SKROTOW = [
     ("start", "Rozpocznij analizę / Przetwórz kolejkę", "Ctrl+Return", False),
@@ -485,13 +538,153 @@ def waliduj_sufiks(sufiks):
     return True, None
 
 
+def _resampluj_sygnal(sygnal, sr_zrodlo, sr_cel):
+    if sr_zrodlo == sr_cel or len(sygnal) == 0:
+        return sygnal.astype(np.float32, copy=False)
+    try:
+        return soxr.resample(
+            sygnal.astype(np.float32, copy=False), int(sr_zrodlo), int(sr_cel), quality="HQ"
+        ).astype(np.float32, copy=False)
+    except Exception:
+        dzielnik = math.gcd(int(sr_zrodlo), int(sr_cel))
+        return resample_poly(
+            sygnal, int(sr_cel) // dzielnik, int(sr_zrodlo) // dzielnik
+        ).astype(np.float32)
+
+
 def wyciagnij_sygnal(sciezka, sr=SR, side=True):
-    y, _ = librosa.load(sciezka, sr=sr, mono=False)
-    if side and y.ndim == 2:
-        return (y[0] - y[1]).astype(np.float32)
-    if y.ndim == 2:
-        return librosa.to_mono(y).astype(np.float32)
-    return y.astype(np.float32)
+    """Wczytuje plik beda do float32 (kanał Side lub mono), preferując szybki soundfile + soxr."""
+    try:
+        dane, sr_zrodlo = sf.read(sciezka, dtype="float32", always_2d=True)
+        if dane.shape[1] >= 2:
+            y = (dane[:, 0] - dane[:, 1]) if side else (0.5 * (dane[:, 0] + dane[:, 1]))
+        else:
+            y = dane[:, 0]
+        return _resampluj_sygnal(y, sr_zrodlo, sr)
+    except Exception:
+        y, _ = librosa.load(sciezka, sr=sr, mono=False)
+        if side and y.ndim == 2:
+            return (y[0] - y[1]).astype(np.float32)
+        if y.ndim == 2:
+            return librosa.to_mono(y).astype(np.float32)
+        return y.astype(np.float32)
+
+
+def _wczytaj_audio_pcm(sciezka):
+    """Dekoduje plik audio raz do tablicy 2D int16 (N, kanaly) oraz sample_rate."""
+    try:
+        probki, sr = sf.read(sciezka, dtype="int16", always_2d=True)
+        if not probki.flags.c_contiguous:
+            probki = np.ascontiguousarray(probki)
+        return probki, int(sr)
+    except Exception:
+        audio = AudioSegment.from_file(sciezka)
+        audio_16 = audio if audio.sample_width == 2 else audio.set_sample_width(2)
+        probki = np.frombuffer(audio_16.raw_data, dtype=np.int16)
+        kanaly = max(1, int(audio_16.channels))
+        probki = probki.reshape(-1, kanaly)
+        return probki, int(audio_16.frame_rate)
+
+
+def _wyciagnij_mono_16k_z_pcm(probki_int16, sr_zrodlo, czy_przerwano_fn=None):
+    """Konwertuje 2D int16 PCM do 16 kHz mono float32 strumieniowo (niskie zużycie RAM)."""
+    sr_zrodlo = int(sr_zrodlo)
+    n_probek = len(probki_int16)
+    if n_probek == 0:
+        return np.empty(0, dtype=np.float32)
+
+    kanaly = probki_int16.shape[1]
+    skala = np.float32(1.0 / 32768.0)
+    krok = max(sr_zrodlo * 30, 65536)
+
+    if sr_zrodlo == 16000:
+        if kanaly >= 2:
+            return (
+                (probki_int16[:, 0].astype(np.float32) + probki_int16[:, 1].astype(np.float32))
+                * np.float32(0.5 / 32768.0)
+            )
+        return probki_int16[:, 0].astype(np.float32) * skala
+
+    strumien = soxr.ResampleStream(
+        sr_zrodlo, 16000, num_channels=1, dtype="float32", quality="HQ"
+    )
+    fragmenty = []
+    for start in range(0, n_probek, krok):
+        if czy_przerwano_fn is not None and czy_przerwano_fn():
+            raise AnalizaPrzerwana("Analiza została przerwana przez użytkownika.")
+        wycinek = probki_int16[start : start + krok]
+        if kanaly >= 2:
+            mono = (
+                wycinek[:, 0].astype(np.float32) + wycinek[:, 1].astype(np.float32)
+            ) * np.float32(0.5 / 32768.0)
+        else:
+            mono = wycinek[:, 0].astype(np.float32) * skala
+        ostatni = (start + krok) >= n_probek
+        wyj = strumien.resample_chunk(mono, last=ostatni)
+        if len(wyj) > 0:
+            fragmenty.append(wyj)
+    if not fragmenty:
+        return np.empty(0, dtype=np.float32)
+    return np.concatenate(fragmenty).astype(np.float32, copy=False)
+
+
+def _oblicz_cechy_segmentera_z_pcm(probki_int16, sr_zrodlo, czy_przerwano_fn=None):
+    """Wyznacza (mspec, loge, difflen) dla inaSpeechSegmenter bezpośrednio z PCM w RAM."""
+    sig16 = _wyciagnij_mono_16k_z_pcm(probki_int16, sr_zrodlo, czy_przerwano_fn=czy_przerwano_fn)
+    if czy_przerwano_fn is not None and czy_przerwano_fn():
+        raise AnalizaPrzerwana("Analiza została przerwana przez użytkownika.")
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore", message="divide by zero encountered in log", category=RuntimeWarning
+        )
+        _, loge, _, mspec = _ina_segmenter.mfcc(sig16, get_mspec=True)
+
+    difflen = 0
+    if len(loge) < 68:
+        difflen = 68 - len(loge)
+        mspec = np.concatenate((mspec, np.ones((difflen, 24), dtype=mspec.dtype) * np.min(mspec)))
+    return mspec, loge, difflen
+
+
+def _wyciagnij_wycinek_sygnalu(probki_int16, sr_zrodlo, start_sek, stop_sek, sr_cel=SR, side=True):
+    """Wycina i resampluje wyłącznie wskazany fragment mowy (zamiast całego wielogodzinnego pliku)."""
+    n_probek = len(probki_int16)
+    i0 = max(0, int(start_sek * sr_zrodlo))
+    i1 = min(n_probek, int(stop_sek * sr_zrodlo))
+    if i1 <= i0:
+        return np.empty(0, dtype=np.float32)
+    sl = probki_int16[i0:i1]
+    if sl.shape[1] >= 2:
+        if side:
+            sygnal = (sl[:, 0].astype(np.float32) - sl[:, 1].astype(np.float32)) * np.float32(
+                1.0 / 32768.0
+            )
+        else:
+            sygnal = (sl[:, 0].astype(np.float32) + sl[:, 1].astype(np.float32)) * np.float32(
+                0.5 / 32768.0
+            )
+    else:
+        sygnal = sl[:, 0].astype(np.float32) * np.float32(1.0 / 32768.0)
+    return _resampluj_sygnal(sygnal, sr_zrodlo, sr_cel)
+
+
+def _wyciagnij_wycinek_mid_side(probki_int16, sr_zrodlo, start_sek, stop_sek, sr_cel=SR):
+    """Wycina i resampluje sygnały Mid oraz Side wyłącznie dla wskazanego fragmentu mowy."""
+    n_probek = len(probki_int16)
+    i0 = max(0, int(start_sek * sr_zrodlo))
+    i1 = min(n_probek, int(stop_sek * sr_zrodlo))
+    if i1 <= i0:
+        return np.empty(0, dtype=np.float32), None, False
+    sl = probki_int16[i0:i1]
+    if sl.shape[1] >= 2:
+        l_ch = sl[:, 0].astype(np.float32)
+        r_ch = sl[:, 1].astype(np.float32)
+        skala = np.float32(0.5 / 32768.0)
+        mid = _resampluj_sygnal((l_ch + r_ch) * skala, sr_zrodlo, sr_cel)
+        side = _resampluj_sygnal((l_ch - r_ch) * skala, sr_zrodlo, sr_cel)
+        return mid, side, True
+    mid = _resampluj_sygnal(sl[:, 0].astype(np.float32) * np.float32(1.0 / 32768.0), sr_zrodlo, sr_cel)
+    return mid, None, False
 
 
 def _dekoduj_pcm_16bit(audio):
@@ -500,13 +693,6 @@ def _dekoduj_pcm_16bit(audio):
     if audio_16.channels >= 2:
         probki = probki.reshape(-1, audio_16.channels)
     return probki, audio_16.channels, audio_16.frame_rate
-
-
-def _resampluj_sygnal(sygnal, sr_zrodlo, sr_cel):
-    if sr_zrodlo == sr_cel or len(sygnal) == 0:
-        return sygnal.astype(np.float32, copy=False)
-    dzielnik = math.gcd(sr_zrodlo, sr_cel)
-    return resample_poly(sygnal, sr_cel // dzielnik, sr_zrodlo // dzielnik).astype(np.float32)
 
 
 def sygnal_z_audiosegment(audio, sr=SR, side=True):
@@ -527,6 +713,123 @@ def sygnaly_mid_side_z_audiosegment(audio, sr=SR):
 
     mid = _resampluj_sygnal(probki, sr_zrodlo, sr)
     return mid, None, False
+
+
+def _wytnij_klip_pcm(probki_int16, sr_zrodlo, start_ms, stop_ms, sr_cel, kanaly_cel, fade_ms=FADE_KRAWEDZI_MS):
+    """Wycina fragment PCM int16, dopasowuje format do docelowego, nakłada fade-in/out i zwraca bytes."""
+    n_probek = len(probki_int16)
+    i0 = max(0, int(round(start_ms * sr_zrodlo / 1000.0)))
+    i1 = min(n_probek, int(round(stop_ms * sr_zrodlo / 1000.0)))
+    if i1 <= i0:
+        return b"", False
+
+    klip = probki_int16[i0:i1]
+
+    # Dopasowanie liczby kanałów (np. gdy w jednym zestawie są pliki mono i stereo)
+    kanaly_zr = klip.shape[1]
+    if kanaly_zr != kanaly_cel:
+        if kanaly_cel == 2 and kanaly_zr == 1:
+            klip = np.repeat(klip, 2, axis=1)
+        elif kanaly_cel == 1 and kanaly_zr >= 2:
+            srednia = ((klip[:, 0].astype(np.int32) + klip[:, 1].astype(np.int32)) // 2).astype(np.int16)
+            klip = srednia[:, np.newaxis]
+        elif kanaly_zr > kanaly_cel:
+            klip = klip[:, :kanaly_cel]
+
+    # Dopasowanie częstotliwości próbkowania (tylko jeśli pliki w zestawie mają różne SR)
+    if sr_zrodlo != sr_cel:
+        klip_f = klip.astype(np.float32) * np.float32(1.0 / 32768.0)
+        przeskalowany = soxr.resample(klip_f, int(sr_zrodlo), int(sr_cel), quality="HQ")
+        if przeskalowany.ndim == 1:
+            przeskalowany = przeskalowany[:, np.newaxis]
+        klip = np.clip(np.round(przeskalowany * 32767.0), -32768, 32767).astype(np.int16)
+    else:
+        klip = np.array(klip, dtype=np.int16, copy=True)
+
+    # Płynny fade-in i fade-out na krawędziach (zapobiega trzaskom)
+    n_klip = len(klip)
+    n_fade = int(round(fade_ms * sr_cel / 1000.0))
+    ma_fade = n_fade > 0 and n_klip > 2 * n_fade
+    if ma_fade:
+        rampa_in = np.linspace(0.0, 1.0, n_fade, endpoint=False, dtype=np.float32)[:, np.newaxis]
+        rampa_out = np.linspace(1.0, 0.0, n_fade, endpoint=False, dtype=np.float32)[:, np.newaxis]
+        klip[:n_fade] = np.round(klip[:n_fade].astype(np.float32) * rampa_in).astype(np.int16)
+        klip[-n_fade:] = np.round(klip[-n_fade:].astype(np.float32) * rampa_out).astype(np.int16)
+
+    if not klip.flags.c_contiguous:
+        klip = np.ascontiguousarray(klip)
+    return klip.tobytes(), ma_fade
+
+
+def _znajdz_plik_ffmpeg():
+    konwerter = getattr(AudioSegment, "converter", None)
+    if konwerter and (os.path.isfile(konwerter) or shutil.which(konwerter)):
+        return konwerter
+    return shutil.which("ffmpeg") or "ffmpeg"
+
+
+def _eksportuj_pcm_do_mp3(fragmenty_pcm, sr, kanaly, sciezka_wyjsciowa, czy_przerwano_fn=None):
+    """Strumieniuje bufory int16 PCM bezpośrednio do ffmpeg (bez tymczasowego WAV na dysku)."""
+    ffmpeg_bin = _znajdz_plik_ffmpeg()
+    polecenie = [
+        ffmpeg_bin,
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "s16le",
+        "-ar",
+        str(int(sr)),
+        "-ac",
+        str(int(kanaly)),
+        "-i",
+        "pipe:0",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        BITRATE_EKSPORTU_MP3,
+        "-compression_level",
+        POZIOM_KOMPRESJI_LAME,
+        sciezka_wyjsciowa,
+    ]
+    proc = subprocess.Popen(
+        polecenie,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        for porcja in fragmenty_pcm:
+            if czy_przerwano_fn is not None and czy_przerwano_fn():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise AnalizaPrzerwana("Analiza została przerwana przez użytkownika.")
+            if porcja:
+                proc.stdin.write(porcja)
+        proc.stdin.close()
+        stderr_bajty = proc.stderr.read()
+        kod = proc.wait()
+        if kod != 0:
+            blad = stderr_bajty.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"Błąd eksportu MP3 (ffmpeg kod {kod}): {blad or 'nieznany błąd'}")
+    except BaseException:
+        try:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+        except OSError:
+            pass
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if os.path.isfile(sciezka_wyjsciowa):
+            try:
+                os.remove(sciezka_wyjsciowa)
+            except OSError:
+                pass
+        raise
 
 
 def _normalizuj_ramki(macierz):
@@ -1590,6 +1893,9 @@ class SilnikAudio:
 
     def __init__(self):
         self.seg = None
+        self._cache_bedow = {}
+        self._fn_infer_vad = None
+        self._fn_infer_vad_model = None
 
     @staticmethod
     def _sprawdz_przerwanie(czy_przerwano_fn):
@@ -1602,13 +1908,177 @@ class SilnikAudio:
                 status_fn("Ładowanie modelu AI (inaSpeechSegmenter)...")
             if loguj_fn is not None:
                 loguj_fn("Ładowanie modelu inaSpeechSegmenter...")
-            self.seg = Segmenter(detect_gender=False)
+            self.seg = Segmenter(detect_gender=False, batch_size=BATCH_SIZE_SEGMENTERA)
+
+    def _pobierz_fn_infer_vad(self, vad):
+        """Zwraca skompilowaną funkcję grafową @tf.function dla modelu VAD (bez ponownego trasowania)."""
+        if self._fn_infer_vad is not None and self._fn_infer_vad_model is vad.nn:
+            return self._fn_infer_vad
+
+        import tensorflow as tf
+
+        nmel = int(getattr(vad, "nmel", 21))
+
+        @tf.function(
+            input_signature=[tf.TensorSpec(shape=[None, 68, nmel, 1], dtype=tf.float32)],
+            reduce_retracing=True,
+        )
+        def _infer(tensor_wej):
+            return vad.nn(tensor_wej, training=False)
+
+        self._fn_infer_vad = _infer
+        self._fn_infer_vad_model = vad.nn
+        return _infer
+
+    def pobierz_wzorzec_beda(self, sciezka_bedu, uzyj_side, loguj_fn=None, status_fn=None):
+        """Wczytuje i buforuje wzorzec CQT/FFT beda w pamięci między analizami."""
+        abs_sc = os.path.abspath(sciezka_bedu)
+        try:
+            st = os.stat(abs_sc)
+            klucz = (abs_sc, st.st_mtime_ns, st.st_size, bool(uzyj_side))
+        except OSError:
+            klucz = (abs_sc, 0, 0, bool(uzyj_side))
+
+        wzorzec = self._cache_bedow.get(klucz)
+        if wzorzec is not None:
+            if loguj_fn is not None:
+                loguj_fn(
+                    f"Użyto zapamiętanego wzorca beda: {os.path.basename(sciezka_bedu)} (Side={uzyj_side})."
+                )
+            return wzorzec
+
+        if status_fn is not None:
+            status_fn(f"Analizowanie beda: {os.path.basename(sciezka_bedu)}...")
+        if loguj_fn is not None:
+            loguj_fn(f"Analizowanie beda: {os.path.basename(sciezka_bedu)} (Side={uzyj_side})...")
+        y_podklad = wyciagnij_sygnal(abs_sc, sr=SR, side=uzyj_side)
+        wzorzec = przygotuj_wzorzec_beda(y_podklad, sr=SR)
+        self._cache_bedow[klucz] = wzorzec
+        return wzorzec
+
+    def _segmentuj_z_cech(self, mspec, loge, difflen, czy_przerwano_fn=None, stride=STRIDE_SEGMENTERA):
+        """Szybka segmentacja AI: widok okien bez kopiowania, skompilowany graf @tf.function i krok 80 ms."""
+        self._sprawdz_przerwanie(czy_przerwano_fn)
+        vad = getattr(self.seg, "vad", None)
+        if vad is None or getattr(self.seg, "detect_gender", False):
+            return self.seg.segment_feats(mspec, loge, difflen, 0)
+
+        lseg = []
+        for lab, start, stop in _ina_segmenter._binidx2seglist(
+            _ina_segmenter._energy_activity(loge, self.seg.energy_ratio)[::2]
+        ):
+            lseg.append(("noEnergy" if lab == 0 else "energy", start, stop))
+
+        mspec_vad = np.ascontiguousarray(mspec[:, : vad.nmel] if vad.nmel < 24 else mspec)
+        w = 68
+        base_step = 2
+        n_frames, h = mspec_vad.shape
+        n_raw = ((n_frames - w) // base_step) + 1
+        lpad = w // (2 * base_step)
+        rpad = w // (2 * base_step) - 1 + (n_frames % 2)
+        n_total = lpad + n_raw + rpad
+        if difflen > 0:
+            n_total -= int(difflen / 2)
+
+        raw_view = _ina_segmenter.vaw(mspec_vad, (w, h), step=base_step).reshape(n_raw, w, h)
+        stride = max(1, int(stride))
+
+        segmenty_info = []
+        indeksy_do_oceny = []
+        for lab, start, stop in lseg:
+            if lab != vad.inlabel:
+                segmenty_info.append((lab, start, stop, None, 0))
+                continue
+            start_c = max(0, min(start, n_total))
+            stop_c = max(start_c, min(stop, n_total))
+            dl = stop_c - start_c
+            if dl == 0:
+                segmenty_info.append((lab, start, stop, np.empty(0, dtype=np.int64), 0))
+                continue
+            lok_idx = np.arange(0, dl, stride, dtype=np.int64)
+            if lok_idx[-1] != dl - 1:
+                lok_idx = np.append(lok_idx, dl - 1)
+            raw_idx = np.clip((start_c + lok_idx) - lpad, 0, n_raw - 1)
+            indeksy_do_oceny.append(raw_idx)
+            segmenty_info.append((lab, start, stop, lok_idx, dl))
+
+        liczba_klas = len(vad.outlabels)
+        if indeksy_do_oceny:
+            wszystkie_raw = np.concatenate(indeksy_do_oceny)
+            n_eval = len(wszystkie_raw)
+            rozmiar_paczki = max(64, int(getattr(vad, "batch_size", BATCH_SIZE_SEGMENTERA)))
+            infer_fn = self._pobierz_fn_infer_vad(vad)
+            wyniki_eval = np.empty((n_eval, liczba_klas), dtype=np.float32)
+
+            for idx in range(0, n_eval, rozmiar_paczki):
+                self._sprawdz_przerwanie(czy_przerwano_fn)
+                p = raw_view[wszystkie_raw[idx : idx + rozmiar_paczki]].astype(
+                    np.float32, copy=True
+                )
+                plaskie = p.reshape(len(p), -1)
+                sr = np.mean(plaskie, axis=1, keepdims=True)
+                odch = np.std(plaskie, axis=1, keepdims=True)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    plaskie -= sr
+                    plaskie /= odch
+                poprawne = np.all(np.isfinite(plaskie), axis=1)
+                if not np.all(poprawne):
+                    p[~poprawne] = 0.0
+                pred = infer_fn(p[:, :, :, np.newaxis]).numpy()
+                if not np.all(poprawne):
+                    pred[~poprawne] = 0.5
+                wyniki_eval[idx : idx + len(p)] = pred
+        else:
+            wyniki_eval = np.empty((0, liczba_klas), dtype=np.float32)
+
+        macierz_przejsc = _ina_segmenter.diag_trans_exp(vad.viterbi_arg, liczba_klas)
+        ret = []
+        offset = 0
+        for lab, start, stop, lok_idx, dl in segmenty_info:
+            self._sprawdz_przerwanie(czy_przerwano_fn)
+            if lab != vad.inlabel:
+                ret.append((lab, start, stop))
+                continue
+            k = len(lok_idx)
+            r_sub = wyniki_eval[offset : offset + k]
+            offset += k
+            if dl == 0:
+                continue
+            if stride == 1 or k == dl:
+                r = r_sub
+            else:
+                x_full = np.arange(dl, dtype=np.float32)
+                x_sub = lok_idx.astype(np.float32)
+                r = np.empty((dl, liczba_klas), dtype=np.float32)
+                for c in range(liczba_klas):
+                    r[:, c] = np.interp(x_full, x_sub, r_sub[:, c])
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message="divide by zero encountered in log", category=RuntimeWarning
+                )
+                pred = _ina_segmenter.viterbi_decoding(
+                    np.log(np.maximum(r, 1e-12)), macierz_przejsc
+                )
+            for lab2, start2, stop2 in _ina_segmenter._binidx2seglist(pred):
+                ret.append((vad.outlabels[int(lab2)], start2 + start, stop2 + start))
+
+        return [(lab, start * 0.02, stop * 0.02) for lab, start, stop in ret]
+
+    @staticmethod
+    def _przygotuj_plik_roboczy(zrodlo_info, czy_przerwano_fn=None):
+        """Dekoduje plik raz do PCM int16 i liczy cechy MFCC 16 kHz (gotowe do prefetchingu w tle)."""
+        if czy_przerwano_fn is not None and czy_przerwano_fn():
+            raise AnalizaPrzerwana("Analiza została przerwana przez użytkownika.")
+        probki_int16, sr_zrodlo = _wczytaj_audio_pcm(zrodlo_info["sciezka"])
+        mspec, loge, difflen = _oblicz_cechy_segmentera_z_pcm(
+            probki_int16, sr_zrodlo, czy_przerwano_fn=czy_przerwano_fn
+        )
+        return probki_int16, sr_zrodlo, mspec, loge, difflen
 
     def _analizuj_plik_bez_beda(
-        self, segmentation, audio, prog, uzyj_side, loguj_fn, czy_przerwano_fn=None
+        self, segmentation, probki_int16, sr_zrodlo, prog, uzyj_side, loguj_fn, czy_przerwano_fn=None
     ):
-        y_mid, y_side, czy_stereo = sygnaly_mid_side_z_audiosegment(audio, sr=SR)
-        dlugosc_y = len(y_mid)
+        czy_stereo = probki_int16.shape[1] >= 2
         uzyj_stereo = uzyj_side and czy_stereo
         dopasowane = []
 
@@ -1617,11 +2087,9 @@ class SilnikAudio:
             if label != "speech" or (stop - start) < MIN_DLUGOSC_BEZ_BEDA_SEK:
                 continue
 
-            start_probka = max(0, int(start * SR))
-            stop_probka = min(dlugosc_y, int(stop * SR))
-            frag_mid = y_mid[start_probka:stop_probka]
-            frag_side = y_side[start_probka:stop_probka] if y_side is not None else None
-
+            frag_mid, frag_side, _ = _wyciagnij_wycinek_mid_side(
+                probki_int16, sr_zrodlo, start, stop, sr_cel=SR
+            )
             pasuje, wynik = ocen_mowe_bez_beda(
                 frag_mid, frag_side, sr=SR, uzyj_side=uzyj_stereo, prog=prog
             )
@@ -1632,10 +2100,17 @@ class SilnikAudio:
         return dopasowane
 
     def _analizuj_plik_z_bedem(
-        self, segmentation, audio, wzorzec_beda, prog, uzyj_side, loguj_fn, czy_przerwano_fn=None
+        self,
+        segmentation,
+        probki_int16,
+        sr_zrodlo,
+        wzorzec_beda,
+        prog,
+        uzyj_side,
+        loguj_fn,
+        czy_przerwano_fn=None,
     ):
-        y_caly = sygnal_z_audiosegment(audio, sr=SR, side=uzyj_side)
-        dlugosc_y = len(y_caly)
+        dlugosc_pliku_sek = len(probki_int16) / float(sr_zrodlo) if sr_zrodlo > 0 else 0.0
         dlugosc_beda_sek = wzorzec_beda["dlugosc_sek"]
         dopasowane = []
 
@@ -1651,15 +2126,15 @@ class SilnikAudio:
             if dlugosc_frag < MIN_OKNO_ANALIZY_SEK:
                 srodek = 0.5 * (start + stop)
                 analiza_start = max(0.0, srodek - 0.5 * MIN_OKNO_ANALIZY_SEK)
-                analiza_stop = min(dlugosc_y / SR, analiza_start + MIN_OKNO_ANALIZY_SEK)
+                analiza_stop = min(dlugosc_pliku_sek, analiza_start + MIN_OKNO_ANALIZY_SEK)
                 analiza_start = max(0.0, analiza_stop - MIN_OKNO_ANALIZY_SEK)
             else:
                 analiza_start = start
                 analiza_stop = stop
 
-            start_probka = max(0, int(analiza_start * SR))
-            stop_probka = min(dlugosc_y, int(analiza_stop * SR))
-            y_frag = y_caly[start_probka:stop_probka]
+            y_frag = _wyciagnij_wycinek_sygnalu(
+                probki_int16, sr_zrodlo, analiza_start, analiza_stop, sr_cel=SR, side=uzyj_side
+            )
 
             pasuje, wynik, poz_beda = czy_gra_podklad(y_frag, wzorzec_beda, sr=SR, prog=prog)
             if dlugosc_beda_sek > 0 and analiza_start != start:
@@ -1675,19 +2150,20 @@ class SilnikAudio:
 
     def _dolacz_dopasowane_wycinki(
         self,
-        polaczona_mowa,
+        fragmenty_pcm,
+        stan_wyjscia,
         wycinki_reaper,
         zrodlo_info,
-        audio,
+        probki_int16,
+        sr_zrodlo,
         dopasowane,
-        odstep,
         scalaj_przerwy,
         tryb_bez_beda,
         dlugosc_beda_sek,
         loguj_fn,
     ):
         if not dopasowane:
-            return polaczona_mowa
+            return
 
         if scalaj_przerwy:
             if tryb_bez_beda:
@@ -1701,7 +2177,7 @@ class SilnikAudio:
         else:
             przedzialy = [(s, e) for s, e, _ in dopasowane]
 
-        dlugosc_audio_ms = len(audio)
+        dlugosc_audio_ms = int(round(len(probki_int16) * 1000.0 / sr_zrodlo)) if sr_zrodlo > 0 else 0
         margines_sek = MARGINES_KRAWEDZI_SEK if scalaj_przerwy else 0.0
         poprz_stop_ms = 0
 
@@ -1711,15 +2187,29 @@ class SilnikAudio:
             if stop_ms <= start_ms:
                 continue
 
-            wycinek = audio[start_ms:stop_ms]
-            ma_fade = len(wycinek) > 2 * FADE_KRAWEDZI_MS
-            if ma_fade:
-                wycinek = wycinek.fade_in(FADE_KRAWEDZI_MS).fade_out(FADE_KRAWEDZI_MS)
+            if stan_wyjscia["sr"] is None:
+                stan_wyjscia["sr"] = int(sr_zrodlo)
+                stan_wyjscia["kanaly"] = int(probki_int16.shape[1])
+                n_cisza = int(round(ODSTEP_CISZY_MS * stan_wyjscia["sr"] / 1000.0))
+                stan_wyjscia["cisza_probki"] = n_cisza
+                stan_wyjscia["cisza_bytes"] = bytes(n_cisza * stan_wyjscia["kanaly"] * 2)
 
-            if len(polaczona_mowa) > 0:
-                polaczona_mowa += odstep
-            pozycja_na_osi_sek = len(polaczona_mowa) / 1000.0
-            polaczona_mowa += wycinek
+            sr_cel = stan_wyjscia["sr"]
+            kanaly_cel = stan_wyjscia["kanaly"]
+            klip_bytes, ma_fade = _wytnij_klip_pcm(
+                probki_int16, sr_zrodlo, start_ms, stop_ms, sr_cel, kanaly_cel, FADE_KRAWEDZI_MS
+            )
+            if not klip_bytes:
+                continue
+
+            if fragmenty_pcm:
+                fragmenty_pcm.append(stan_wyjscia["cisza_bytes"])
+                stan_wyjscia["probki"] += stan_wyjscia["cisza_probki"]
+
+            pozycja_na_osi_sek = stan_wyjscia["probki"] / float(sr_cel)
+            fragmenty_pcm.append(klip_bytes)
+            n_klip_probek = len(klip_bytes) // (kanaly_cel * 2)
+            stan_wyjscia["probki"] += n_klip_probek
 
             wycinki_reaper.append(
                 {
@@ -1733,12 +2223,10 @@ class SilnikAudio:
                     "nazwa_zrodla": zrodlo_info["nazwa"],
                     "zip_zrodlo": zrodlo_info["zip_zrodlo"],
                     "zip_wpis": zrodlo_info["zip_wpis"],
-                    "sample_rate": audio.frame_rate,
+                    "sample_rate": sr_cel,
                 }
             )
             poprz_stop_ms = stop_ms
-
-        return polaczona_mowa
 
     def przetworz_zestaw_plikow(
         self,
@@ -1746,7 +2234,6 @@ class SilnikAudio:
         wzorzec_beda,
         prog,
         uzyj_side,
-        odstep,
         scalaj_przerwy=True,
         loguj_fn=None,
         status_fn=None,
@@ -1777,58 +2264,121 @@ class SilnikAudio:
         data_pliku, zrodlo_daty = ustal_date_pliku(elementy[0])
         if zrodlo_daty in ("nazwa", "zip"):
             loguj(f"  Wykryto datę z nazwy pliku: {data_pliku}")
-        polaczona_mowa = AudioSegment.empty()
+
+        fragmenty_pcm = []
+        stan_wyjscia = {
+            "sr": None,
+            "kanaly": None,
+            "probki": 0,
+            "cisza_probki": 0,
+            "cisza_bytes": b"",
+        }
         wycinki_reaper = []
         tryb_bez_beda = wzorzec_beda is None
         dlugosc_beda_sek = 0.0 if tryb_bez_beda else wzorzec_beda["dlugosc_sek"]
 
-        for idx, zrodlo_info in enumerate(elementy, start=1):
+        def _przetworz_dane_pliku(idx, zrodlo_info, probki_int16, sr_zrodlo, mspec, loge, difflen):
             self._sprawdz_przerwanie(czy_przerwano_fn)
-            sciezka_pliku = zrodlo_info["sciezka"]
             if status_fn is not None:
-                status_fn(f"Analizowanie ({idx}/{len(elementy)}): {os.path.basename(zrodlo_info['nazwa'])}")
+                status_fn(
+                    f"Analizowanie ({idx}/{len(elementy)}): {os.path.basename(zrodlo_info['nazwa'])}"
+                )
             loguj(f"  Plik: {zrodlo_info['nazwa']}")
 
-            segmentation = self.seg(sciezka_pliku)
-            self._sprawdz_przerwanie(czy_przerwano_fn)
-            audio = AudioSegment.from_file(sciezka_pliku)
+            segmentation = self._segmentuj_z_cech(
+                mspec, loge, difflen, czy_przerwano_fn=czy_przerwano_fn
+            )
             self._sprawdz_przerwanie(czy_przerwano_fn)
 
-            if tryb_bez_beda:
-                dopasowane = self._analizuj_plik_bez_beda(
-                    segmentation, audio, prog, uzyj_side, loguj, czy_przerwano_fn=czy_przerwano_fn
-                )
+            if any(lab == "speech" for lab, _, _ in segmentation):
+                if tryb_bez_beda:
+                    dopasowane = self._analizuj_plik_bez_beda(
+                        segmentation,
+                        probki_int16,
+                        sr_zrodlo,
+                        prog,
+                        uzyj_side,
+                        loguj,
+                        czy_przerwano_fn=czy_przerwano_fn,
+                    )
+                else:
+                    dopasowane = self._analizuj_plik_z_bedem(
+                        segmentation,
+                        probki_int16,
+                        sr_zrodlo,
+                        wzorzec_beda,
+                        prog,
+                        uzyj_side,
+                        loguj,
+                        czy_przerwano_fn=czy_przerwano_fn,
+                    )
             else:
-                dopasowane = self._analizuj_plik_z_bedem(
-                    segmentation,
-                    audio,
-                    wzorzec_beda,
-                    prog,
-                    uzyj_side,
-                    loguj,
-                    czy_przerwano_fn=czy_przerwano_fn,
-                )
+                dopasowane = []
 
             self._sprawdz_przerwanie(czy_przerwano_fn)
-            polaczona_mowa = self._dolacz_dopasowane_wycinki(
-                polaczona_mowa,
+            self._dolacz_dopasowane_wycinki(
+                fragmenty_pcm,
+                stan_wyjscia,
                 wycinki_reaper,
                 zrodlo_info,
-                audio,
+                probki_int16,
+                sr_zrodlo,
                 dopasowane,
-                odstep,
                 scalaj_przerwy,
                 tryb_bez_beda,
                 dlugosc_beda_sek,
                 loguj,
             )
 
-            audio = None
-
             if po_pliku is not None:
                 po_pliku()
 
-        return polaczona_mowa, data_pliku, wycinki_reaper
+        if len(elementy) == 1:
+            zrodlo_info = elementy[0]
+            if status_fn is not None:
+                status_fn(f"Wczytywanie (1/1): {os.path.basename(zrodlo_info['nazwa'])}")
+            probki_int16, sr_zrodlo, mspec, loge, difflen = self._przygotuj_plik_roboczy(
+                zrodlo_info, czy_przerwano_fn=czy_przerwano_fn
+            )
+            _przetworz_dane_pliku(1, zrodlo_info, probki_int16, sr_zrodlo, mspec, loge, difflen)
+            del probki_int16, mspec, loge
+        else:
+            # Prefetch kolejnego pliku w tle (dekodowanie + MFCC równolegle z siecią neuronową)
+            pula = ThreadPoolExecutor(max_workers=1)
+            przyszlosc = None
+            try:
+                if status_fn is not None:
+                    status_fn(
+                        f"Wczytywanie (1/{len(elementy)}): {os.path.basename(elementy[0]['nazwa'])}"
+                    )
+                przyszlosc = pula.submit(
+                    self._przygotuj_plik_roboczy, elementy[0], czy_przerwano_fn
+                )
+                for idx, zrodlo_info in enumerate(elementy, start=1):
+                    self._sprawdz_przerwanie(czy_przerwano_fn)
+                    probki_int16, sr_zrodlo, mspec, loge, difflen = przyszlosc.result()
+                    przyszlosc = None
+
+                    if idx < len(elementy):
+                        przyszlosc = pula.submit(
+                            self._przygotuj_plik_roboczy, elementy[idx], czy_przerwano_fn
+                        )
+
+                    _przetworz_dane_pliku(
+                        idx, zrodlo_info, probki_int16, sr_zrodlo, mspec, loge, difflen
+                    )
+                    del probki_int16, mspec, loge
+            finally:
+                if przyszlosc is not None:
+                    przyszlosc.cancel()
+                pula.shutdown(wait=True, cancel_futures=True)
+
+        wynik_pcm = {
+            "fragmenty": fragmenty_pcm,
+            "sr": stan_wyjscia["sr"],
+            "kanaly": stan_wyjscia["kanaly"],
+        }
+        return wynik_pcm, data_pliku, wycinki_reaper
 
     def wykonaj_analize_standard(
         self,
@@ -1884,13 +2434,11 @@ class SilnikAudio:
             loguj(f"Tryb bez beda: wykrywanie mowy mówionej (Side={uzyj_side})...")
             wzorzec_beda = None
         else:
-            status(f"Analizowanie beda: {os.path.basename(sciezka_bedu)}...")
-            loguj(f"Analizowanie beda: {os.path.basename(sciezka_bedu)} (Side={uzyj_side})...")
-            y_podklad = wyciagnij_sygnal(sciezka_bedu, sr=SR, side=uzyj_side)
-            wzorzec_beda = przygotuj_wzorzec_beda(y_podklad, sr=SR)
+            wzorzec_beda = self.pobierz_wzorzec_beda(
+                sciezka_bedu, uzyj_side, loguj_fn=loguj, status_fn=status
+            )
 
         self._sprawdz_przerwanie(czy_przerwano_fn)
-        odstep = AudioSegment.silent(duration=ODSTEP_CISZY_MS)
         zapisane_pliki = []
         projekty_reaper = []
         licznik = {"wartosc": 0}
@@ -1906,12 +2454,11 @@ class SilnikAudio:
             )
             self._sprawdz_przerwanie(czy_przerwano_fn)
             postep(0, len(pliki_do_przetworzenia))
-            polaczona_mowa, data_pliku, wycinki_reaper = self.przetworz_zestaw_plikow(
+            wynik_pcm, data_pliku, wycinki_reaper = self.przetworz_zestaw_plikow(
                 pliki_do_przetworzenia,
                 wzorzec_beda,
                 prog,
                 uzyj_side,
-                odstep,
                 scalaj_przerwy=scalaj_przerwy,
                 loguj_fn=loguj,
                 status_fn=status,
@@ -1920,11 +2467,17 @@ class SilnikAudio:
             )
 
         self._sprawdz_przerwanie(czy_przerwano_fn)
-        if len(polaczona_mowa) > 0:
+        if wynik_pcm["fragmenty"]:
             status("Eksportowanie wynikowego pliku MP3...")
             data_do_nazwy = niestandardowa_data or data_pliku
             sciezka_wyjsciowa = unikalna_sciezka_wyjsciowa(folder_wy, data_do_nazwy, sufiks)
-            polaczona_mowa.export(sciezka_wyjsciowa, format="mp3")
+            _eksportuj_pcm_do_mp3(
+                wynik_pcm["fragmenty"],
+                wynik_pcm["sr"],
+                wynik_pcm["kanaly"],
+                sciezka_wyjsciowa,
+                czy_przerwano_fn=czy_przerwano_fn,
+            )
             zapisane_pliki.append(sciezka_wyjsciowa)
             projekty_reaper.append(
                 {"sciezka_wyjsciowa": sciezka_wyjsciowa, "wycinki": wycinki_reaper}
@@ -1969,8 +2522,6 @@ class SilnikAudio:
         lacznie_plikow = sum(liczby_plikow)
         postep(0, max(lacznie_plikow, 1))
 
-        odstep = AudioSegment.silent(duration=ODSTEP_CISZY_MS)
-        cache_bedow = {}
         zapisane_pliki = []
         projekty_reaper = []
         zajete_sciezki = set()
@@ -2004,14 +2555,9 @@ class SilnikAudio:
                     loguj(f"  Tryb bez beda: wykrywanie mowy mówionej (Side={uzyj_side})...")
                     wzorzec_beda = None
                 else:
-                    klucz_bedu = (os.path.abspath(sciezka_bedu), uzyj_side)
-                    if klucz_bedu not in cache_bedow:
-                        loguj(
-                            f"  Analizowanie beda: {os.path.basename(sciezka_bedu)} (Side={uzyj_side})..."
-                        )
-                        y_podklad = wyciagnij_sygnal(sciezka_bedu, sr=SR, side=uzyj_side)
-                        cache_bedow[klucz_bedu] = przygotuj_wzorzec_beda(y_podklad, sr=SR)
-                    wzorzec_beda = cache_bedow[klucz_bedu]
+                    wzorzec_beda = self.pobierz_wzorzec_beda(
+                        sciezka_bedu, uzyj_side, loguj_fn=lambda m: loguj(f"  {m}")
+                    )
 
                 self._sprawdz_przerwanie(czy_przerwano_fn)
                 with tempfile.TemporaryDirectory(prefix="ekstraktor_zip_") as katalog_tymczasowy:
@@ -2019,12 +2565,11 @@ class SilnikAudio:
                         pliki, katalog_tymczasowy, loguj_fn=loguj
                     )
                     self._sprawdz_przerwanie(czy_przerwano_fn)
-                    polaczona_mowa, data_pliku, wycinki_reaper = self.przetworz_zestaw_plikow(
+                    wynik_pcm, data_pliku, wycinki_reaper = self.przetworz_zestaw_plikow(
                         pliki_do_przetworzenia,
                         wzorzec_beda,
                         prog,
                         uzyj_side,
-                        odstep,
                         scalaj_przerwy=scalaj_przerwy,
                         loguj_fn=loguj,
                         status_fn=lambda s, n=numer, tot=len(pozycje): status(f"[{n}/{tot}] {s}"),
@@ -2033,13 +2578,19 @@ class SilnikAudio:
                     )
 
                 self._sprawdz_przerwanie(czy_przerwano_fn)
-                if len(polaczona_mowa) > 0:
+                if wynik_pcm["fragmenty"]:
                     status(f"[{numer}/{len(pozycje)}] Eksportowanie MP3...")
                     data_do_nazwy = poz.get("niestandardowa_data") or niestandardowa_data or data_pliku
                     sciezka_wyjsciowa = unikalna_sciezka_wyjsciowa(
                         folder_wy, data_do_nazwy, sufiks, zajete_sciezki
                     )
-                    polaczona_mowa.export(sciezka_wyjsciowa, format="mp3")
+                    _eksportuj_pcm_do_mp3(
+                        wynik_pcm["fragmenty"],
+                        wynik_pcm["sr"],
+                        wynik_pcm["kanaly"],
+                        sciezka_wyjsciowa,
+                        czy_przerwano_fn=czy_przerwano_fn,
+                    )
                     zajete_sciezki.add(os.path.abspath(sciezka_wyjsciowa))
                     zapisane_pliki.append(sciezka_wyjsciowa)
                     projekty_reaper.append(
