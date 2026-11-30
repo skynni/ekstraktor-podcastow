@@ -60,6 +60,10 @@ def uruchom_pyinstaller():
         "pyannote.core",
         "--hidden-import",
         "soxr",
+        "--hidden-import",
+        "PySide6.QtSvg",
+        "--hidden-import",
+        "PySide6.QtXml",
         "--exclude-module",
         "onnxruntime",
         "--exclude-module",
@@ -143,9 +147,14 @@ def skopiuj_zasoby_portable():
         "=====================================================\n\n"
         "1. Rozpakuj cale archiwum do dowolnego folderu.\n"
         "2. Uruchom plik Ekstraktor_podcastow.exe.\n"
-        "3. Wrzuć nagrania (lub archiwa .zip) do folderu 'nagrania' albo wybierz je recznie w programie.\n"
-        "4. Gotowe pliki zapisza sie w folderze 'wyniki'.\n\n"
-        "Uwaga: Nie przenos samego pliku .exe bez folderu '_internal' i 'bin'.\n"
+        "3. Wrzuc nagrania (lub archiwa .zip) do folderu 'nagrania', wybierz je recznie\n"
+        "   albo przeciagnij bezposrednio na okno aplikacji (Drag & Drop).\n"
+        "4. Mozesz analizowac pojedyncze pasmo albo przelaczyc aplikacje w tryb kolejki\n"
+        "   z oddzielnym bedem i data audycji dla kazdej pozycji.\n"
+        "5. Gotowe pliki MP3 zapisuja sie w folderze wyjsciowym (domyslnie 'wyniki',\n"
+        "   mozna go zmienic w Ustawieniach). Po analizie mozesz tez wygenerowac projekt\n"
+        "   REAPER (.rpp) przyciskiem 'Popraw w Reaper'.\n\n"
+        "Uwaga: Nie przenos samego pliku .exe bez folderow '_internal' i 'bin'.\n"
     )
     (KATALOG_DIST / "README_PORTABLE.txt").write_text(readme_tekst, encoding="utf-8")
 
