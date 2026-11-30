@@ -70,7 +70,6 @@ from audio_engine import (
     QT_FILTR_AUDIO,
     QT_FILTR_WEJSCIE,
     ROZSZERZENIA_WEJSCIOWE,
-    SKROTY_LOKALNE_TABELI,
     SilnikAudio,
     WERSJA_APLIKACJI,
     czy_dostepny_ffmpeg,
@@ -99,6 +98,7 @@ from ui_widgets import (
     DymekPostepuAnalizy,
     KartaSkrotowKlawiszowych,
     KartaZUpuszczaniem,
+    OknoEdycjiPozycjiKolejkiDialog,
     OknoParametrowDialog,
     OknoZakonczeniaDialog,
     PrzelacznikSegmentowy,
@@ -189,6 +189,7 @@ class OknoGlowne(FluentWidget):
         self._skroty = dict(self.ustawienia_ui.get("skroty", DOMYSLNE_SKROTY))
         self._obiekty_skrotow = []
         self._nagrywanie_skrotu = False
+        self._std_zrodlo_wybrane = False
 
         self._zastosuj_motyw(self.ustawienia_ui.get("motyw", "auto"), zapisz=False)
         setThemeColor("#0078D4")
@@ -1065,6 +1066,10 @@ class OknoGlowne(FluentWidget):
         self.btn_kol_dol.setToolTip("Przesuń zaznaczoną pozycję niżej")
         self.btn_kol_dol.clicked.connect(lambda: self.przesun_w_kolejce(1))
 
+        self.btn_kol_edytuj = PushButton(FluentIcon.EDIT, "Edytuj", karta_tabela)
+        self.btn_kol_edytuj.setToolTip("Edytuj zaznaczoną pozycję w kolejce (lub kliknij wiersz dwukrotnie)")
+        self.btn_kol_edytuj.clicked.connect(self.edytuj_pozycje_kolejki)
+
         self.btn_kol_usun = PushButton(FluentIcon.DELETE, "Usuń", karta_tabela)
         self.btn_kol_usun.clicked.connect(self.usun_z_kolejki)
 
@@ -1073,11 +1078,15 @@ class OknoGlowne(FluentWidget):
 
         wiersz_tab_bar.addWidget(self.btn_kol_gora)
         wiersz_tab_bar.addWidget(self.btn_kol_dol)
+        wiersz_tab_bar.addWidget(self.btn_kol_edytuj)
         wiersz_tab_bar.addWidget(self.btn_kol_usun)
         wiersz_tab_bar.addWidget(self.btn_kol_wyczysc)
         uklad_tab.addLayout(wiersz_tab_bar)
 
         self.tabela_kolejki = TableWidget(karta_tabela)
+        self.tabela_kolejki.itemDoubleClicked.connect(
+            lambda item: self.edytuj_pozycje_kolejki(item.row())
+        )
         self.tabela_kolejki.setColumnCount(6)
         self.tabela_kolejki.setHorizontalHeaderLabels(
             ["#", "Pliki audio", "Bed", "Sufiks", "Data audycji", "Status"]
@@ -1409,9 +1418,11 @@ class OknoGlowne(FluentWidget):
         sciezka = self.edit_std_folder.text().strip()
         if sciezka and os.path.isdir(sciezka):
             norm = os.path.normpath(sciezka)
+            self._std_zrodlo_wybrane = True
             self._folder_wejsciowy = norm
             self.ostatni_katalog = norm
             self._zapisz_ustawienia_trwale()
+            self._odswiez_podglad_nazwy_std()
 
     def _ustaw_prog(self, wartosc):
         if self._synchronizacja_ustawien:
@@ -1498,6 +1509,9 @@ class OknoGlowne(FluentWidget):
         return None
 
     def _oblicz_podglad_nazwy(self, data_reczna, pierwszy_plik, sufiks, zajete_sciezki=None):
+        if not pierwszy_plik or not os.path.isfile(pierwszy_plik):
+            return "", "", None
+
         poprawny, _ = waliduj_sufiks(sufiks)
         if not poprawny:
             return "Wynik: niepoprawny sufiks", "Sufiks zawiera niedozwolone znaki nazwy pliku.", None
@@ -1505,26 +1519,21 @@ class OknoGlowne(FluentWidget):
         if data_reczna:
             data_str = data_reczna
             zrodlo_opisu = "data ustawiona ręcznie"
-        elif pierwszy_plik and os.path.isfile(pierwszy_plik):
-            wykryta, opis_zrodla = wykryj_date_z_pliku_bez_rozpakowywania(pierwszy_plik)
-            if wykryta:
-                data_str = wykryta
-                zrodlo_opisu = opis_zrodla
-            else:
-                data_str = "RRRR.MM.DD"
-                zrodlo_opisu = "data zostanie pobrana po wskazaniu nagrania"
         else:
-            data_str = "RRRR.MM.DD"
-            zrodlo_opisu = "data zostanie pobrana automatycznie po wskazaniu nagrania"
+            wykryta, opis_zrodla = wykryj_date_z_pliku_bez_rozpakowywania(pierwszy_plik)
+            if not wykryta:
+                return "", "", None
+            data_str = wykryta
+            zrodlo_opisu = opis_zrodla
 
-        if data_str != "RRRR.MM.DD" and self._folder_wyjsciowy:
+        if self._folder_wyjsciowy:
             pelna = unikalna_sciezka_wyjsciowa(
                 self._folder_wyjsciowy, data_str, sufiks, zajete_sciezki
             )
             nazwa_pliku = os.path.basename(pelna)
         else:
             nazwa_pliku = f"{data_str}{sufiks}.mp3"
-            pelna = os.path.join(self._folder_wyjsciowy, nazwa_pliku) if self._folder_wyjsciowy else nazwa_pliku
+            pelna = nazwa_pliku
 
         podpowiedz = f"Plik wynikowy: {pelna}\nŹródło daty: {zrodlo_opisu}"
         return f"Wynik: {nazwa_pliku}", podpowiedz, pelna
@@ -1533,6 +1542,11 @@ class OknoGlowne(FluentWidget):
         if not hasattr(self, "lbl_podglad_nazwy") or not hasattr(self, "picker_daty"):
             return
         if hasattr(self, "sw_tryb_kolejki") and self.sw_tryb_kolejki.isChecked():
+            self.lbl_podglad_nazwy.setText("")
+            self.lbl_podglad_nazwy.setToolTip("")
+            return
+        tryb_zrodla = self.seg_std_zrodlo.currentRouteKey()
+        if tryb_zrodla == "folder" and not getattr(self, "_std_zrodlo_wybrane", False):
             self.lbl_podglad_nazwy.setText("")
             self.lbl_podglad_nazwy.setToolTip("")
             return
@@ -1550,7 +1564,7 @@ class OknoGlowne(FluentWidget):
             sufiks = self.edit_std_brak_sufiks.text().strip()
 
         pierwszy = self._pierwszy_plik_do_podgladu(
-            self.seg_std_zrodlo.currentRouteKey(),
+            tryb_zrodla,
             self.edit_std_folder.text().strip(),
             self.standard_wybrane_pliki,
             sciezka_bedu=sciezka_bedu,
@@ -1679,6 +1693,7 @@ class OknoGlowne(FluentWidget):
             )
             return
 
+        self._std_zrodlo_wybrane = True
         self._folder_wejsciowy = folder_norm
         self.ostatni_katalog = folder_norm
         self._zapisz_ustawienia_trwale()
@@ -2179,6 +2194,31 @@ class OknoGlowne(FluentWidget):
             return None
         return zaznaczone[0].row()
 
+    def edytuj_pozycje_kolejki(self, indeks=None):
+        if self.przetwarzanie_aktywne:
+            return
+        idx = indeks if isinstance(indeks, int) else self._zaznaczony_wiersz_kolejki()
+        if idx is None or not (0 <= idx < len(self.kolejka)):
+            if not self.kolejka:
+                return
+            self._pokaz_info("Wybierz pozycję", "Zaznacz w tabeli pozycję, którą chcesz edytować.")
+            return
+
+        dialog = OknoEdycjiPozycjiKolejkiDialog(
+            pozycja=self.kolejka[idx],
+            numer_pozycji=idx + 1,
+            bedy=self.bedy,
+            ostatni_katalog=self.ostatni_katalog,
+            parent=self,
+        )
+        if dialog.exec() and dialog.wynik is not None:
+            self.kolejka[idx] = dialog.wynik
+            self.odswiez_tabele_kolejki(zaznacz_indeks=idx)
+            self._pokaz_sukces(
+                "Zaktualizowano pozycję",
+                f"Pozycja #{idx + 1} ({dialog.wynik['etykieta_beda']}).",
+            )
+
     def usun_z_kolejki(self):
         if self.przetwarzanie_aktywne:
             return
@@ -2253,6 +2293,7 @@ class OknoGlowne(FluentWidget):
         self.bedy = {k: dict(v) for k, v in DOMYSLNE_BEDY.items()}
 
         self.seg_std_zrodlo.setCurrentItem("folder")
+        self._std_zrodlo_wybrane = False
         self._folder_wejsciowy = DOMYSLNY_FOLDER_WEJSCIOWY
         self.ostatni_katalog = (
             DOMYSLNY_FOLDER_WEJSCIOWY
@@ -2523,6 +2564,7 @@ class OknoGlowne(FluentWidget):
             self.btn_dodaj_do_kolejki,
             self.btn_kol_gora,
             self.btn_kol_dol,
+            self.btn_kol_edytuj,
             self.btn_kol_usun,
             self.btn_kol_wyczysc,
             self.btn_zapisz_nowego_beda,

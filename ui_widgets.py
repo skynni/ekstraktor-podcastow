@@ -5,11 +5,13 @@ from PySide6.QtCore import QDate, QEvent, QPoint, QRectF, Qt, QThread, QTimer, S
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QListWidget,
     QListWidgetItem,
     QScrollArea,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -18,9 +20,11 @@ from qfluentwidgets import (
     CalendarPicker,
     CaptionLabel,
     CardWidget,
+    ComboBox,
     DoubleSpinBox,
     FluentIcon,
     IconWidget,
+    LineEdit,
     MessageBoxBase,
     PlainTextEdit,
     PrimaryPushButton,
@@ -43,11 +47,19 @@ from qfluentwidgets.components.date_time.calendar_view import CalendarView
 from audio_engine import (
     AnalizaPrzerwana,
     DEFINICJE_SKROTOW,
+    DOMYSLNY_SUFIKS_BRAK_BEDA,
+    KATALOG_SKRYPTU,
     OPIS_PARAMETROW_DETEKCJI,
+    QT_FILTR_AUDIO,
+    QT_FILTR_WEJSCIE,
     ROZSZERZENIA_WEJSCIOWE,
     formatuj_skrot_do_wyswietlenia,
+    formatuj_wybrane_pliki,
     normalizuj_skrot,
     odmien_pliki,
+    sciezka_zapisanego_beda,
+    waliduj_pliki_wejsciowe,
+    waliduj_sufiks,
 )
 
 
@@ -1086,6 +1098,239 @@ class WyborDatyPicker(CalendarPicker):
             pozycja = QPoint(px, py)
 
         view.exec(pozycja)
+
+
+class OknoEdycjiPozycjiKolejkiDialog(MessageBoxBase):
+    """Fluent okno edycji istniejącej pozycji w kolejce (pliki, bed, sufiks, data audycji)."""
+
+    def __init__(self, pozycja, numer_pozycji, bedy, ostatni_katalog=None, parent=None):
+        super().__init__(parent)
+        self._bedy = bedy
+        self._ostatni_katalog = ostatni_katalog or KATALOG_SKRYPTU
+        self._wybrane_pliki = list(pozycja.get("pliki") or [])
+        self.wynik = None
+
+        self.widget.setMinimumWidth(560)
+        self.widget.setMaximumWidth(640)
+
+        self.viewLayout.addWidget(SubtitleLabel(f"Edycja pozycji #{numer_pozycji}", self))
+
+        # 1. Pliki wejściowe
+        self.viewLayout.addWidget(StrongBodyLabel("Pliki audio / ZIP", self))
+        wiersz_pliki = QHBoxLayout()
+        wiersz_pliki.setSpacing(8)
+        self.edit_pliki = LineEdit(self)
+        self.edit_pliki.setReadOnly(True)
+        self.edit_pliki.setText(formatuj_wybrane_pliki(self._wybrane_pliki))
+        self.btn_pliki = PushButton(FluentIcon.FOLDER_ADD, "Zmień pliki...", self)
+        self.btn_pliki.clicked.connect(self._wybierz_pliki)
+        wiersz_pliki.addWidget(self.edit_pliki, 1)
+        wiersz_pliki.addWidget(self.btn_pliki)
+        self.viewLayout.addLayout(wiersz_pliki)
+
+        # 2. Wybór beda
+        self.viewLayout.addWidget(StrongBodyLabel("Wybór beda", self))
+        self.seg_bed = PrzelacznikSegmentowy(self)
+        self.seg_bed.addItem("zapisany", "Zapisany bed")
+        self.seg_bed.addItem("custom", "Customowy bed")
+        self.seg_bed.addItem("brak", "Brak beda")
+        self.viewLayout.addWidget(self.seg_bed)
+
+        self.stos_bed = QStackedWidget(self)
+
+        # Zapisany bed
+        str_zap = QWidget(self)
+        ukl_zap = QHBoxLayout(str_zap)
+        ukl_zap.setContentsMargins(0, 4, 0, 0)
+        ukl_zap.setSpacing(10)
+        self.combo_bed = ComboBox(str_zap)
+        self.combo_bed.addItems(list(self._bedy.keys()))
+        self.combo_bed.setMinimumWidth(220)
+        self.combo_bed.currentTextChanged.connect(self._odswiez_info_beda)
+        self.lbl_bed_info = CaptionLabel("", str_zap)
+        self.lbl_bed_info.setWordWrap(True)
+        ukl_zap.addWidget(self.combo_bed)
+        ukl_zap.addWidget(self.lbl_bed_info, 1)
+        self.stos_bed.addWidget(str_zap)
+
+        # Custom bed
+        str_cus = QWidget(self)
+        ukl_cus = QHBoxLayout(str_cus)
+        ukl_cus.setContentsMargins(0, 4, 0, 0)
+        ukl_cus.setSpacing(8)
+        self.edit_custom_bed = LineEdit(str_cus)
+        self.edit_custom_bed.setPlaceholderText("Ścieżka do pliku customowego beda...")
+        self.btn_custom_bed = PushButton(FluentIcon.FOLDER, "Wybierz...", str_cus)
+        self.btn_custom_bed.clicked.connect(self._wybierz_custom_bed)
+        self.edit_custom_sufiks = LineEdit(str_cus)
+        self.edit_custom_sufiks.setPlaceholderText("_CUSTOM")
+        self.edit_custom_sufiks.setFixedWidth(110)
+        ukl_cus.addWidget(self.edit_custom_bed, 1)
+        ukl_cus.addWidget(self.btn_custom_bed)
+        ukl_cus.addWidget(BodyLabel("Sufiks:", str_cus))
+        ukl_cus.addWidget(self.edit_custom_sufiks)
+        self.stos_bed.addWidget(str_cus)
+
+        # Brak beda
+        str_brak = QWidget(self)
+        ukl_brak = QHBoxLayout(str_brak)
+        ukl_brak.setContentsMargins(0, 4, 0, 0)
+        ukl_brak.setSpacing(10)
+        ukl_brak.addWidget(
+            CaptionLabel("Wykrywanie samej mowy mówionej (bez pliku podkładu).", str_brak), 1
+        )
+        self.edit_brak_sufiks = LineEdit(str_brak)
+        self.edit_brak_sufiks.setText(DOMYSLNY_SUFIKS_BRAK_BEDA)
+        self.edit_brak_sufiks.setPlaceholderText("_MOWA")
+        self.edit_brak_sufiks.setFixedWidth(110)
+        ukl_brak.addWidget(BodyLabel("Sufiks:", str_brak))
+        ukl_brak.addWidget(self.edit_brak_sufiks)
+        self.stos_bed.addWidget(str_brak)
+
+        self.viewLayout.addWidget(self.stos_bed)
+        self.seg_bed.currentItemChanged.connect(
+            lambda klucz: self.stos_bed.setCurrentIndex({"zapisany": 0, "custom": 1, "brak": 2}[klucz])
+        )
+
+        # 3. Data audycji
+        wiersz_data = QHBoxLayout()
+        wiersz_data.setSpacing(8)
+        wiersz_data.addWidget(StrongBodyLabel("Data audycji:", self))
+        self.picker_daty = WyborDatyPicker(self, kompaktowy=True)
+        self.picker_daty.setMinimumWidth(150)
+        self.picker_daty.setFixedHeight(32)
+        self.picker_daty.ustaw_date_str(pozycja.get("niestandardowa_data"))
+        wiersz_data.addWidget(self.picker_daty)
+
+        self.btn_wyczysc_date = TransparentToolButton(FluentIcon.CLOSE, self)
+        self.btn_wyczysc_date.setFixedSize(28, 28)
+        self.btn_wyczysc_date.setToolTip("Przywróć automatyczną datę z pliku")
+        self.btn_wyczysc_date.setVisible(bool(pozycja.get("niestandardowa_data")))
+        self.btn_wyczysc_date.clicked.connect(self.picker_daty.reset)
+        self.picker_daty.dateChanged.connect(lambda _d: self.btn_wyczysc_date.show())
+        self.picker_daty.zresetowano.connect(self.btn_wyczysc_date.hide)
+        wiersz_data.addWidget(self.btn_wyczysc_date)
+        wiersz_data.addStretch(1)
+        self.viewLayout.addLayout(wiersz_data)
+
+        # Komunikat błędu walidacji (ukryty, dopóki wszystko jest poprawne)
+        self.lbl_blad = CaptionLabel("", self)
+        self.lbl_blad.setStyleSheet("color: #D13438;")
+        self.lbl_blad.setWordWrap(True)
+        self.lbl_blad.hide()
+        self.viewLayout.addWidget(self.lbl_blad)
+
+        # Wypełnienie początkowego stanu beda
+        sciezka_bedu = pozycja.get("sciezka_bedu")
+        etykieta_beda = pozycja.get("etykieta_beda", "")
+        sufiks = pozycja.get("sufiks", "")
+        if sciezka_bedu is None:
+            self.edit_brak_sufiks.setText(sufiks)
+            self.seg_bed.setCurrentItem("brak")
+        elif etykieta_beda in self._bedy:
+            self.combo_bed.setCurrentText(etykieta_beda)
+            self.seg_bed.setCurrentItem("zapisany")
+        else:
+            self.edit_custom_bed.setText(sciezka_bedu)
+            self.edit_custom_sufiks.setText(sufiks)
+            self.seg_bed.setCurrentItem("custom")
+        self._odswiez_info_beda()
+
+        self.yesButton.setText("Zapisz zmiany")
+        self.cancelButton.setText("Anuluj")
+
+    def _pokaz_blad(self, tekst):
+        self.lbl_blad.setText(tekst)
+        self.lbl_blad.show()
+
+    def _odswiez_info_beda(self, nazwa=None):
+        cel = nazwa if nazwa is not None else self.combo_bed.currentText()
+        if cel not in self._bedy:
+            self.lbl_bed_info.setText("")
+            return
+        info = self._bedy[cel]
+        suf = info["sufiks"] if info["sufiks"] else "(brak)"
+        self.lbl_bed_info.setText(f"Plik: {os.path.basename(info['plik'])}  |  Sufiks: {suf}")
+
+    def _wybierz_pliki(self):
+        pocz = (
+            os.path.dirname(self._wybrane_pliki[0])
+            if self._wybrane_pliki and os.path.isdir(os.path.dirname(self._wybrane_pliki[0]))
+            else self._ostatni_katalog
+        )
+        pliki, _ = QFileDialog.getOpenFileNames(
+            self, "Wybierz pliki audio lub archiwa ZIP", pocz, QT_FILTR_WEJSCIE
+        )
+        if not pliki:
+            return
+        poprawne, bledy = waliduj_pliki_wejsciowe(pliki)
+        if not poprawne:
+            self._pokaz_blad(bledy[0] if bledy else "Nie wybrano poprawnych plików audio lub ZIP.")
+            return
+        self._wybrane_pliki = poprawne
+        self.edit_pliki.setText(formatuj_wybrane_pliki(poprawne))
+        self.lbl_blad.hide()
+
+    def _wybierz_custom_bed(self):
+        sciezka, _ = QFileDialog.getOpenFileName(
+            self, "Wybierz plik customowego beda", KATALOG_SKRYPTU, QT_FILTR_AUDIO
+        )
+        if sciezka:
+            self.edit_custom_bed.setText(os.path.normpath(sciezka))
+            self.seg_bed.setCurrentItem("custom")
+            self.lbl_blad.hide()
+
+    def validate(self):
+        self.lbl_blad.hide()
+        if not self._wybrane_pliki:
+            self._pokaz_blad("Wybierz przynajmniej jeden plik audio lub archiwum ZIP.")
+            return False
+        for sc in self._wybrane_pliki:
+            if not os.path.isfile(sc):
+                self._pokaz_blad(f"Nie znaleziono pliku: {os.path.basename(sc)}")
+                return False
+
+        typ = self.seg_bed.currentRouteKey()
+        if typ == "zapisany":
+            nazwa = self.combo_bed.currentText()
+            if nazwa not in self._bedy:
+                self._pokaz_blad("Wybierz zapisanego beda z listy.")
+                return False
+            sciezka_bedu = sciezka_zapisanego_beda(self._bedy, nazwa)
+            if not os.path.isfile(sciezka_bedu):
+                self._pokaz_blad(f"Nie znaleziono pliku beda: {os.path.basename(sciezka_bedu)}")
+                return False
+            sufiks = self._bedy[nazwa]["sufiks"]
+            etykieta_beda = nazwa
+        elif typ == "brak":
+            sufiks = self.edit_brak_sufiks.text().strip()
+            poprawny, blad = waliduj_sufiks(sufiks)
+            if not poprawny:
+                self._pokaz_blad(blad)
+                return False
+            sciezka_bedu = None
+            etykieta_beda = "Brak beda"
+        else:
+            sciezka_bedu = self.edit_custom_bed.text().strip()
+            if not sciezka_bedu or not os.path.isfile(sciezka_bedu):
+                self._pokaz_blad("Wybierz poprawny plik audio dla customowego beda.")
+                return False
+            sufiks = self.edit_custom_sufiks.text().strip()
+            poprawny, blad = waliduj_sufiks(sufiks)
+            if not poprawny:
+                self._pokaz_blad(blad)
+                return False
+            etykieta_beda = f"Custom ({os.path.basename(sciezka_bedu)})"
+
+        self.wynik = {
+            "pliki": sorted(self._wybrane_pliki, key=lambda p: os.path.basename(p)),
+            "etykieta_beda": etykieta_beda,
+            "sciezka_bedu": sciezka_bedu,
+            "sufiks": sufiks,
+            "niestandardowa_data": self.picker_daty.pobierz_date_str(),
+            "status": "Oczekuje",
+        }
+        return True
 
 
 class DymekPostepuAnalizy(StateToolTip):
