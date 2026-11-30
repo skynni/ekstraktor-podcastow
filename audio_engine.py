@@ -9,6 +9,9 @@ import shutil
 import zipfile
 import tempfile
 import subprocess
+import webbrowser
+import urllib.error
+import urllib.request
 from datetime import datetime
 
 # Zabezpieczenie strumieni przed brakiem konsoli w trybie portable (--windowed)
@@ -36,6 +39,10 @@ from pydub import AudioSegment
 
 # Domyślne bedy: nazwa -> {"plik": nazwa_lub_sciezka, "sufiks": sufiks, "domyslne": True}
 WERSJA_APLIKACJI = "2.0.0"
+GITHUB_REPO = "skynni/ekstraktor-podcastow"
+URL_GITHUB_RELEASES = f"https://github.com/{GITHUB_REPO}/releases"
+URL_GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+URL_GITHUB_API_TAGS = f"https://api.github.com/repos/{GITHUB_REPO}/tags?per_page=15"
 NAZWA_IKONY_APLIKACJI = "app_icon.ico"
 DOMYSLNY_BED = "Pasmo popołudniowe"
 DOMYSLNE_BEDY = {
@@ -715,6 +722,93 @@ def otworz_plik(sciezka):
     else:
         subprocess.Popen(["xdg-open", sciezka])
     return True
+
+
+def otworz_url(url):
+    if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+        return False
+    return bool(webbrowser.open(url))
+
+
+_WZORZEC_SEMVER = re.compile(r"^[vV]?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?")
+
+
+def parsuj_wersje(tekst):
+    """Zamienia tag wersji (np. 'v2.1.0' lub '2.0.0-beta.1') na porównywalną krotkę."""
+    if not tekst or not isinstance(tekst, str):
+        return None
+    dopas = _WZORZEC_SEMVER.match(tekst.strip())
+    if not dopas:
+        return None
+    czesci = [int(x) for x in dopas.group(1).split(".")]
+    while len(czesci) < 3:
+        czesci.append(0)
+    prerelease = dopas.group(2)
+    # Wydanie stabilne (1) jest nowsze niż pre-release (0) o tym samym numerze
+    return (tuple(czesci), 0 if prerelease else 1, prerelease or "")
+
+
+def czy_nowsza_wersja(kandydat, aktualna=WERSJA_APLIKACJI):
+    v_kand = parsuj_wersje(kandydat)
+    v_akt = parsuj_wersje(aktualna)
+    if v_kand is None or v_akt is None:
+        return False
+    return v_kand > v_akt
+
+
+def _pobierz_json_github(url, timeout=5.0):
+    naglowki = {
+        "User-Agent": f"Ekstraktor-podcastow/{WERSJA_APLIKACJI}",
+        "Accept": "application/vnd.github+json",
+    }
+    req = urllib.request.Request(url, headers=naglowki)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        dane = resp.read().decode("utf-8", errors="replace")
+    return json.loads(dane)
+
+
+def sprawdz_aktualizacje_github(aktualna_wersja=WERSJA_APLIKACJI, timeout=5.0):
+    """Sprawdza w tle na GitHubie, czy istnieje nowszy tag/wydanie. Niczego nie pobiera ani nie nadpisuje."""
+    wynik = {
+        "dostepna": False,
+        "aktualna_wersja": aktualna_wersja,
+        "nowa_wersja": None,
+        "url_pobrania": URL_GITHUB_RELEASES,
+        "blad": None,
+    }
+    try:
+        try:
+            dane = _pobierz_json_github(URL_GITHUB_API_LATEST, timeout=timeout)
+            tag = (dane.get("tag_name") or "").strip() if isinstance(dane, dict) else ""
+            if tag:
+                url = dane.get("html_url") or f"{URL_GITHUB_RELEASES}/tag/{tag}"
+                wynik["nowa_wersja"] = tag
+                wynik["url_pobrania"] = url
+                wynik["dostepna"] = czy_nowsza_wersja(tag, aktualna_wersja)
+                return wynik
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+
+        # Fallback: gdy opublikowano sam tag bez opublikowanego GitHub Release (404 dla /releases/latest)
+        tagi = _pobierz_json_github(URL_GITHUB_API_TAGS, timeout=timeout)
+        if isinstance(tagi, list):
+            najnowszy_tag = None
+            najnowsza_krotka = None
+            for wpis in tagi:
+                nazwa_tagu = (wpis.get("name") or "").strip() if isinstance(wpis, dict) else ""
+                krotka = parsuj_wersje(nazwa_tagu)
+                if krotka is not None and (najnowsza_krotka is None or krotka > najnowsza_krotka):
+                    najnowsza_krotka = krotka
+                    najnowszy_tag = nazwa_tagu
+            if najnowszy_tag:
+                wynik["nowa_wersja"] = najnowszy_tag
+                wynik["url_pobrania"] = f"{URL_GITHUB_RELEASES}/tag/{najnowszy_tag}"
+                wynik["dostepna"] = czy_nowsza_wersja(najnowszy_tag, aktualna_wersja)
+        return wynik
+    except Exception as e:
+        wynik["blad"] = str(e)
+        return wynik
 
 
 _WZORCE_DATY_W_NAZWIE = (
