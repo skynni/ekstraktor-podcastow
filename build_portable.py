@@ -5,6 +5,11 @@ import zipfile
 import subprocess
 from pathlib import Path
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 KATALOG_PROJEKTU = Path(__file__).resolve().parent
 SKRYPT_GLOWNY = KATALOG_PROJEKTU / "Ekstraktor_podcastow.py"
 NAZWA_APLIKACJI = "Ekstraktor_podcastow"

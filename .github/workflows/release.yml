@@ -12,6 +12,8 @@ permissions:
 jobs:
   build-windows-portable:
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
 
     steps:
       - name: Pobranie repozytorium
