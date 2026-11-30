@@ -3,6 +3,8 @@ import re
 import sys
 import json
 import math
+import time
+import uuid
 import shutil
 import zipfile
 import tempfile
@@ -476,7 +478,14 @@ def wypakuj_pliki_z_zip(sciezka_zip, katalog_docelowy):
                 except OSError:
                     pass
 
-                wypakowane.append((sciezka_cel, info.filename))
+                wypakowane.append(
+                    {
+                        "sciezka": sciezka_cel,
+                        "nazwa": info.filename,
+                        "zip_zrodlo": os.path.abspath(sciezka_zip),
+                        "zip_wpis": info.filename,
+                    }
+                )
             return wypakowane
     except zipfile.BadZipFile as e:
         raise ValueError(
@@ -497,9 +506,252 @@ def przygotuj_pliki_do_analizy(sciezki_wejsciowe, katalog_tymczasowy, loguj_fn=N
             nr_zip += 1
             wynik.extend(wypakuj_pliki_z_zip(sciezka, podkatalog))
         else:
-            wynik.append((sciezka, os.path.basename(sciezka)))
+            wynik.append(
+                {
+                    "sciezka": os.path.abspath(sciezka),
+                    "nazwa": os.path.basename(sciezka),
+                    "zip_zrodlo": None,
+                    "zip_wpis": None,
+                }
+            )
 
     return wynik
+
+
+def _rpp_guid():
+    return "{" + str(uuid.uuid4()).upper() + "}"
+
+
+def _rpp_cytuj(tekst):
+    bezpieczny = str(tekst).replace('"', "'")
+    return f'"{bezpieczny}"'
+
+
+def _rpp_typ_zrodla(sciezka):
+    ext = os.path.splitext(sciezka)[1].lower()
+    mapa = {
+        ".mp3": "MP3",
+        ".wav": "WAVE",
+        ".flac": "FLAC",
+        ".ogg": "VORBIS",
+        ".m4a": "VIDEO",
+    }
+    return mapa.get(ext, "MP3")
+
+
+def _formatuj_czas_mmss(sekundy):
+    calosc = max(0, int(round(sekundy)))
+    godz, reszta = divmod(calosc, 3600)
+    minuty, sek = divmod(reszta, 60)
+    if godz > 0:
+        return f"{godz}:{minuty:02d}:{sek:02d}"
+    return f"{minuty:02d}:{sek:02d}"
+
+
+def _wypakuj_pojedynczy_wpis_zip(sciezka_zip, nazwa_wpisu, katalog_docelowy, uzyte_nazwy):
+    if not os.path.isfile(sciezka_zip):
+        raise FileNotFoundError(f"Nie znaleziono archiwum źródłowego:\n{sciezka_zip}")
+
+    os.makedirs(katalog_docelowy, exist_ok=True)
+    nazwa_bazowa = os.path.basename(nazwa_wpisu.replace("\\", "/"))
+    bezpieczna = ZNAKI_NIEDOZWOLONE_PLIKU.sub("_", nazwa_bazowa)
+    if bezpieczna.lower() in uzyte_nazwy:
+        bezpieczna = f"{len(uzyte_nazwy):03d}_{bezpieczna}"
+    uzyte_nazwy.add(bezpieczna.lower())
+    cel = os.path.join(katalog_docelowy, bezpieczna)
+
+    with zipfile.ZipFile(sciezka_zip, "r") as zf:
+        with zf.open(nazwa_wpisu, "r") as zrodlo, open(cel, "wb") as wyjscie:
+            shutil.copyfileobj(zrodlo, wyjscie)
+
+    return os.path.abspath(cel)
+
+
+def utworz_projekt_reaper(projekt):
+    """Generuje plik projektu REAPER (.rpp) odwołujący się do oryginalnych plików źródłowych."""
+    sciezka_wyjsciowa = projekt["sciezka_wyjsciowa"]
+    wycinki = projekt.get("wycinki") or []
+    if not wycinki:
+        raise ValueError("Brak danych czasowych wycinków do wygenerowania projektu REAPER.")
+
+    sciezka_rpp = os.path.splitext(sciezka_wyjsciowa)[0] + ".rpp"
+    nazwa_projektu = os.path.splitext(os.path.basename(sciezka_wyjsciowa))[0]
+    katalog_mediow_zip = os.path.splitext(sciezka_wyjsciowa)[0] + "_zrodla"
+
+    cache_zip = {}
+    uzyte_nazwy_zip = set()
+    rozwiazane_wycinki = []
+
+    for wycinek in wycinki:
+        zip_zrodlo = wycinek.get("zip_zrodlo")
+        zip_wpis = wycinek.get("zip_wpis")
+        if zip_zrodlo and zip_wpis:
+            klucz = (os.path.abspath(zip_zrodlo), zip_wpis)
+            if klucz not in cache_zip:
+                cache_zip[klucz] = _wypakuj_pojedynczy_wpis_zip(
+                    zip_zrodlo, zip_wpis, katalog_mediow_zip, uzyte_nazwy_zip
+                )
+            sciezka_media = cache_zip[klucz]
+        else:
+            sciezka_media = wycinek.get("sciezka_zrodlowa")
+            if not sciezka_media or not os.path.isfile(sciezka_media):
+                raise FileNotFoundError(
+                    f"Nie znaleziono oryginalnego pliku źródłowego:\n{sciezka_media}"
+                )
+            sciezka_media = os.path.abspath(sciezka_media)
+
+        rozwiazane_wycinki.append((wycinek, sciezka_media))
+
+    sample_rate = wycinki[0].get("sample_rate") or 44100
+    znaczek_czasu = int(time.time())
+    track_guid = _rpp_guid()
+
+    linie = [
+        f'<REAPER_PROJECT 0.1 "7.0" {znaczek_czasu}',
+        "  RIPPLE 0",
+        "  GROUPOVERRIDE 0 0 0",
+        "  AUTOXFADE 129",
+        "  ENVATTACH 3",
+        "  MIXERUIFLAGS 11 48",
+        "  PEAKGAIN 1",
+        "  FEEDBACK 0",
+        "  PANLAW 1",
+        "  PROJOFFS 0 0 0",
+        "  MAXPROJLEN 0 600",
+        "  GRID 3199 8 1 8 1 0 0 0",
+        "  TIMEMODE 1 5 -1 30 0 0 -1",
+        "  VIDEO_CONFIG 0 0 256",
+        "  PANMODE 3",
+        "  CURSOR 0",
+        "  ZOOM 10 0 0",
+        "  VZOOMEX 6 0",
+        "  USE_REC_CFG 0",
+        "  RECMODE 1",
+        "  SMPTESYNC 0 30 100 40 1000 300 0 0 1 0 0",
+        "  LOOP 0",
+        "  LOOPGRAN 0 4",
+        '  RECORD_PATH "" ""',
+        "  <RECORD_CFG",
+        "  >",
+        "  <APPLYFX_CFG",
+        "  >",
+        f"  RENDER_FILE {_rpp_cytuj(os.path.dirname(os.path.abspath(sciezka_wyjsciowa)))}",
+        f"  RENDER_PATTERN {_rpp_cytuj(nazwa_projektu)}",
+        f"  RENDER_FMT 0 2 {sample_rate}",
+        "  RENDER_1X 0",
+        "  RENDER_RANGE 1 0 0 18 1000",
+        "  RENDER_RESAMPLE 3 0 1",
+        "  RENDER_ADDTOPROJ 0",
+        "  RENDER_STEMS 0",
+        "  RENDER_DITHER 0",
+        "  TIMELOCKMODE 0",
+        "  TEMPOENVLOCKMODE 0",
+        "  ITEMMIX 1",
+        "  DEFPITCHMODE 589824 0",
+        "  TAKELANE 1",
+        f"  SAMPLERATE {sample_rate} 0 0",
+        "  TEMPO 120 4 4",
+        "  PLAYRATE 1 0 0.25 4",
+        "  SELECTION 0 0",
+        "  SELECTION2 0 0",
+        "  MASTERAUTOMODE 0",
+        "  MASTERTRACKHEIGHT 0 0",
+        "  MASTERPEAKCOL 16576",
+        "  MASTERMUTESOLO 0",
+        "  MASTERTRACKVIEW 0 0.6667 0.5 0.5 0 0 0 0 0 0 0 0 0 0",
+        "  MASTERHWOUT 0 0 1 0 0 0 0 -1",
+        "  MASTER_NCH 2 2",
+        "  MASTER_VOLUME 1 0 -1 -1 1",
+        "  MASTER_PANMODE 3",
+        "  MASTER_FX 1",
+        "  MASTER_SEL 0",
+    ]
+
+    # Znaczniki czasowe na osi projektu REAPER
+    for idx, (wycinek, _sciezka_media) in enumerate(rozwiazane_wycinki, start=1):
+        nazwa_pliku = os.path.basename(wycinek["nazwa_zrodla"].replace("\\", "/"))
+        start_opis = _formatuj_czas_mmss(wycinek["start_sek"])
+        etykieta_markera = f"Wejście {idx} - {nazwa_pliku} ({start_opis})"
+        linie.append(
+            f"  MARKER {idx} {wycinek['pozycja_sek']:.6f} {_rpp_cytuj(etykieta_markera)} 0 0 1 B {_rpp_guid()} 0"
+        )
+
+    # Ścieżka z nieniszczącymi wycinkami z pełnych nagrań źródłowych
+    linie.extend(
+        [
+            f"  <TRACK {track_guid}",
+            f"    NAME {_rpp_cytuj(nazwa_projektu)}",
+            "    PEAKCOL 16576",
+            "    BEAT -1",
+            "    AUTOMODE 0",
+            "    VOLPAN 1 0 -1 -1 1",
+            "    MUTESOLO 0 0 0",
+            "    IPHASE 0",
+            "    PLAYOFFS 0 1",
+            "    ISBUS 0 0",
+            "    BUSCOMP 0 0 0 0 0",
+            "    SHOWINMIX 1 0.6667 0.5 1 0.5 0 0 0",
+            "    FREEMODE 0",
+            "    SEL 1",
+            "    REC 0 0 1 0 0 0 0 0",
+            "    VU 2",
+            "    TRACKHEIGHT 0 0 0 0 0 0 0",
+            "    INQ 0 0 0 0.5 100 0 0 100",
+            "    NCHAN 2",
+            "    FX 1",
+            f"    TRACKID {track_guid}",
+            "    PERF 0",
+            "    MIDIOUT -1",
+            "    MAINSEND 1 0",
+        ]
+    )
+
+    for idx, (wycinek, sciezka_media) in enumerate(rozwiazane_wycinki, start=1):
+        nazwa_pliku = os.path.basename(wycinek["nazwa_zrodla"].replace("\\", "/"))
+        start_sek = wycinek["start_sek"]
+        dlugosc_sek = wycinek["dlugosc_sek"]
+        stop_sek = start_sek + dlugosc_sek
+        fade_sek = wycinek.get("fade_sek", 0.0)
+        etykieta_itemu = (
+            f"Wejście {idx} - {nazwa_pliku} "
+            f"({_formatuj_czas_mmss(start_sek)} - {_formatuj_czas_mmss(stop_sek)})"
+        )
+        typ_zrodla = _rpp_typ_zrodla(sciezka_media)
+
+        linie.extend(
+            [
+                "    <ITEM",
+                f"      POSITION {wycinek['pozycja_sek']:.6f}",
+                "      SNAPOFFS 0",
+                f"      LENGTH {dlugosc_sek:.6f}",
+                "      LOOP 0",
+                "      ALLTAKES 0",
+                "      FSEL 0",
+                f"      FADEIN 1 {fade_sek:.6f} 0 1 0 0 0",
+                f"      FADEOUT 1 {fade_sek:.6f} 0 1 0 0 0",
+                "      MUTE 0 0",
+                "      SEL 0",
+                f"      IGUID {_rpp_guid()}",
+                f"      IID {idx}",
+                f"      NAME {_rpp_cytuj(etykieta_itemu)}",
+                "      VOLPAN 1 0 1 -1",
+                f"      SOFFS {start_sek:.6f}",
+                "      PLAYRATE 1 1 0 -1 0 0.0025",
+                "      CHANMODE 0",
+                f"      GUID {_rpp_guid()}",
+                f"      <SOURCE {typ_zrodla}",
+                f"        FILE {_rpp_cytuj(sciezka_media)}",
+                "      >",
+                "    >",
+            ]
+        )
+
+    linie.extend(["  >", ">", ""])
+
+    with open(sciezka_rpp, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(linie))
+
+    return sciezka_rpp
 
 
 class PoleZPlaceholderem(tk.Entry):
@@ -1678,8 +1930,8 @@ class AplikacjaAudio:
 
         self.root.after(0, _aktualizuj)
 
-    def otworz_w_reaperze(self, zapisane_pliki, okno_rodzic):
-        if not zapisane_pliki:
+    def otworz_w_reaperze(self, projekty_reaper, folder_wy, okno_rodzic):
+        if not projekty_reaper:
             messagebox.showinfo(
                 "Brak plików",
                 "Nie zapisano żadnych plików audio do otwarcia w programie REAPER.",
@@ -1689,23 +1941,51 @@ class AplikacjaAudio:
 
         sciezka_reapera = znajdz_reapera()
         if not sciezka_reapera:
-            messagebox.showerror(
+            zapisz_mimo_to = messagebox.askyesno(
                 "Nie znaleziono programu REAPER",
-                "Nie wykryto zainstalowanego programu REAPER na tym komputerze.",
+                "Nie wykryto zainstalowanego programu REAPER na tym komputerze.\n"
+                "Czy mimo to wygenerować plik projektu (.rpp) w folderze wynikowym?",
+                parent=okno_rodzic,
+            )
+            if not zapisz_mimo_to:
+                return
+
+        sciezki_rpp = []
+        try:
+            for projekt in projekty_reaper:
+                sciezka_rpp = utworz_projekt_reaper(projekt)
+                sciezki_rpp.append(sciezka_rpp)
+                self.loguj(f"Utworzono projekt REAPER: {sciezka_rpp}")
+        except Exception as e:
+            messagebox.showerror(
+                "Błąd tworzenia projektu REAPER",
+                f"Nie udało się wygenerować pliku projektu (.rpp):\n{e}",
                 parent=okno_rodzic,
             )
             return
 
+        if not sciezka_reapera:
+            messagebox.showinfo(
+                "Zapisano projekt REAPER",
+                f"Wygenerowano pliki projektu (.rpp): {len(sciezki_rpp)}\n"
+                f"Lokalizacja: {folder_wy}",
+                parent=okno_rodzic,
+            )
+            otworz_folder(folder_wy)
+            return
+
         try:
-            subprocess.Popen([sciezka_reapera, "-new", *zapisane_pliki])
+            subprocess.Popen([sciezka_reapera, *sciezki_rpp])
         except Exception as e:
             messagebox.showerror(
                 "Błąd uruchamiania REAPER",
-                f"Nie udało się uruchomić programu REAPER:\n{e}",
+                f"Wygenerowano plik projektu (.rpp), ale nie udało się uruchomić programu REAPER:\n{e}",
                 parent=okno_rodzic,
             )
 
-    def pokaz_okno_zakonczenia(self, folder_wy, zapisane_pliki, podsumowanie=None):
+    def pokaz_okno_zakonczenia(
+        self, folder_wy, zapisane_pliki, podsumowanie=None, projekty_reaper=None
+    ):
         okno = tk.Toplevel(self.root)
         okno.withdraw()
         okno.title("Analiza zakończona")
@@ -1732,7 +2012,7 @@ class AplikacjaAudio:
         ttk.Button(
             okno,
             text="Popraw w Reaper",
-            command=lambda: self.otworz_w_reaperze(zapisane_pliki, okno),
+            command=lambda: self.otworz_w_reaperze(projekty_reaper or [], folder_wy, okno),
             width=16,
         ).pack(in_=ramka_przyciski, side="left", padx=5)
 
@@ -1741,14 +2021,26 @@ class AplikacjaAudio:
         okno.grab_set()
         okno.focus_force()
 
-    def zakoncz_prace(self, folder_wy=None, zapisane_pliki=None, blad_komunikat=None, podsumowanie=None):
+    def zakoncz_prace(
+        self,
+        folder_wy=None,
+        zapisane_pliki=None,
+        blad_komunikat=None,
+        podsumowanie=None,
+        projekty_reaper=None,
+    ):
         def _odblokuj():
             self.przetwarzanie_aktywne = False
             self._ustaw_stan_interfejsu(False)
             if blad_komunikat:
                 messagebox.showerror("Błąd", blad_komunikat, parent=self.root)
             elif folder_wy is not None:
-                self.pokaz_okno_zakonczenia(folder_wy, zapisane_pliki or [], podsumowanie=podsumowanie)
+                self.pokaz_okno_zakonczenia(
+                    folder_wy,
+                    zapisane_pliki or [],
+                    podsumowanie=podsumowanie,
+                    projekty_reaper=projekty_reaper or [],
+                )
 
         self.root.after(0, _odblokuj)
 
@@ -2030,7 +2322,16 @@ class AplikacjaAudio:
         return dopasowane
 
     def _dolacz_dopasowane_wycinki(
-        self, polaczona_mowa, audio, dopasowane, odstep, scalaj_przerwy, tryb_bez_beda, dlugosc_beda_sek
+        self,
+        polaczona_mowa,
+        wycinki_reaper,
+        zrodlo_info,
+        audio,
+        dopasowane,
+        odstep,
+        scalaj_przerwy,
+        tryb_bez_beda,
+        dlugosc_beda_sek,
     ):
         if not dopasowane:
             return polaczona_mowa
@@ -2058,12 +2359,28 @@ class AplikacjaAudio:
                 continue
 
             wycinek = audio[start_ms:stop_ms]
-            if len(wycinek) > 2 * FADE_KRAWEDZI_MS:
+            ma_fade = len(wycinek) > 2 * FADE_KRAWEDZI_MS
+            if ma_fade:
                 wycinek = wycinek.fade_in(FADE_KRAWEDZI_MS).fade_out(FADE_KRAWEDZI_MS)
 
             if len(polaczona_mowa) > 0:
                 polaczona_mowa += odstep
+            pozycja_na_osi_sek = len(polaczona_mowa) / 1000.0
             polaczona_mowa += wycinek
+
+            wycinki_reaper.append(
+                {
+                    "pozycja_sek": pozycja_na_osi_sek,
+                    "start_sek": start_ms / 1000.0,
+                    "dlugosc_sek": (stop_ms - start_ms) / 1000.0,
+                    "fade_sek": (FADE_KRAWEDZI_MS / 1000.0) if ma_fade else 0.0,
+                    "sciezka_zrodlowa": zrodlo_info["sciezka"] if zrodlo_info["zip_zrodlo"] is None else None,
+                    "nazwa_zrodla": zrodlo_info["nazwa"],
+                    "zip_zrodlo": zrodlo_info["zip_zrodlo"],
+                    "zip_wpis": zrodlo_info["zip_wpis"],
+                    "sample_rate": audio.frame_rate,
+                }
+            )
             poprz_stop_ms = stop_ms
 
         return polaczona_mowa
@@ -2078,20 +2395,40 @@ class AplikacjaAudio:
         scalaj_przerwy=True,
         po_pliku=None,
     ):
-        if pliki_audio and isinstance(pliki_audio[0], tuple):
+        if pliki_audio and isinstance(pliki_audio[0], dict):
             elementy = list(pliki_audio)
+        elif pliki_audio and isinstance(pliki_audio[0], tuple):
+            elementy = [
+                {
+                    "sciezka": sciezka,
+                    "nazwa": nazwa,
+                    "zip_zrodlo": None,
+                    "zip_wpis": None,
+                }
+                for sciezka, nazwa in pliki_audio
+            ]
         else:
             posortowane = sorted(pliki_audio, key=lambda p: os.path.basename(p))
-            elementy = [(p, os.path.basename(p)) for p in posortowane]
+            elementy = [
+                {
+                    "sciezka": os.path.abspath(p),
+                    "nazwa": os.path.basename(p),
+                    "zip_zrodlo": None,
+                    "zip_wpis": None,
+                }
+                for p in posortowane
+            ]
 
-        czas_modyfikacji = os.path.getmtime(elementy[0][0])
+        czas_modyfikacji = os.path.getmtime(elementy[0]["sciezka"])
         data_pliku = datetime.fromtimestamp(czas_modyfikacji).strftime("%Y.%m.%d")
         polaczona_mowa = AudioSegment.empty()
+        wycinki_reaper = []
         tryb_bez_beda = wzorzec_beda is None
         dlugosc_beda_sek = 0.0 if tryb_bez_beda else wzorzec_beda["dlugosc_sek"]
 
-        for sciezka_pliku, nazwa_wyswietlana in elementy:
-            self.loguj(f"  Plik: {nazwa_wyswietlana}")
+        for zrodlo_info in elementy:
+            sciezka_pliku = zrodlo_info["sciezka"]
+            self.loguj(f"  Plik: {zrodlo_info['nazwa']}")
             segmentation = self.seg(sciezka_pliku)
             audio = AudioSegment.from_file(sciezka_pliku)
 
@@ -2104,6 +2441,8 @@ class AplikacjaAudio:
 
             polaczona_mowa = self._dolacz_dopasowane_wycinki(
                 polaczona_mowa,
+                wycinki_reaper,
+                zrodlo_info,
                 audio,
                 dopasowane,
                 odstep,
@@ -2118,7 +2457,7 @@ class AplikacjaAudio:
             if po_pliku is not None:
                 po_pliku()
 
-        return polaczona_mowa, data_pliku
+        return polaczona_mowa, data_pliku, wycinki_reaper
 
     def proces_analizy(
         self,
@@ -2170,6 +2509,7 @@ class AplikacjaAudio:
 
             odstep = AudioSegment.silent(duration=ODSTEP_CISZY_MS)
             zapisane_pliki = []
+            projekty_reaper = []
             postep = {"wartosc": 0}
 
             def aktualizuj_postep():
@@ -2182,7 +2522,7 @@ class AplikacjaAudio:
                     pliki_wejsciowe, katalog_tymczasowy, loguj_fn=self.loguj
                 )
                 self.ustaw_postep(0, len(pliki_do_przetworzenia))
-                polaczona_mowa, data_pliku = self._przetworz_zestaw_plikow(
+                polaczona_mowa, data_pliku, wycinki_reaper = self._przetworz_zestaw_plikow(
                     pliki_do_przetworzenia,
                     wzorzec_beda,
                     prog,
@@ -2197,6 +2537,9 @@ class AplikacjaAudio:
                 sciezka_wyjsciowa = os.path.join(folder_wy, nazwa_wyjsciowa)
                 polaczona_mowa.export(sciezka_wyjsciowa, format="mp3")
                 zapisane_pliki.append(sciezka_wyjsciowa)
+                projekty_reaper.append(
+                    {"sciezka_wyjsciowa": sciezka_wyjsciowa, "wycinki": wycinki_reaper}
+                )
                 self.loguj(f"Zapisano: {sciezka_wyjsciowa}")
             else:
                 self.loguj("Nie wykryto pasującej mowy w wybranych plikach.")
@@ -2206,6 +2549,7 @@ class AplikacjaAudio:
                 folder_wy=folder_wy,
                 zapisane_pliki=zapisane_pliki,
                 podsumowanie="Zakończono przetwarzanie nagrania.",
+                projekty_reaper=projekty_reaper,
             )
 
         except Exception as e:
@@ -2226,6 +2570,7 @@ class AplikacjaAudio:
             odstep = AudioSegment.silent(duration=ODSTEP_CISZY_MS)
             cache_bedow = {}
             zapisane_pliki = []
+            projekty_reaper = []
             zajete_sciezki = set()
             liczba_bledow = 0
             postep = {"wartosc": 0}
@@ -2266,7 +2611,7 @@ class AplikacjaAudio:
                         pliki_do_przetworzenia = przygotuj_pliki_do_analizy(
                             pliki, katalog_tymczasowy, loguj_fn=self.loguj
                         )
-                        polaczona_mowa, data_pliku = self._przetworz_zestaw_plikow(
+                        polaczona_mowa, data_pliku, wycinki_reaper = self._przetworz_zestaw_plikow(
                             pliki_do_przetworzenia,
                             wzorzec_beda,
                             prog,
@@ -2283,6 +2628,9 @@ class AplikacjaAudio:
                         polaczona_mowa.export(sciezka_wyjsciowa, format="mp3")
                         zajete_sciezki.add(os.path.abspath(sciezka_wyjsciowa))
                         zapisane_pliki.append(sciezka_wyjsciowa)
+                        projekty_reaper.append(
+                            {"sciezka_wyjsciowa": sciezka_wyjsciowa, "wycinki": wycinki_reaper}
+                        )
                         self.ustaw_status_pozycji_kolejki(idx, "Zapisano")
                         self.loguj(f"  Zapisano: {sciezka_wyjsciowa}")
                     else:
@@ -2308,6 +2656,7 @@ class AplikacjaAudio:
                 folder_wy=folder_wy,
                 zapisane_pliki=zapisane_pliki,
                 podsumowanie=podsumowanie,
+                projekty_reaper=projekty_reaper,
             )
 
         except Exception as e:
