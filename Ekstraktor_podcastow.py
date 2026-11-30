@@ -329,7 +329,7 @@ class OknoGlowne(FluentWidget):
     def _pokaz_ostrzezenie_ffmpeg(self):
         InfoBar.warning(
             title="Nie wykryto FFmpeg",
-            content="Brak ffmpeg.exe (w folderze bin/ lub w PATH). Przetwarzanie plików audio może się nie powieść.",
+            content="Brak ffmpeg.exe w folderze bin/ i w PATH. Bez niego analiza plików audio nie zadziała.",
             orient=Qt.Orientation.Horizontal,
             isClosable=True,
             position=InfoBarPosition.TOP,
@@ -390,7 +390,7 @@ class OknoGlowne(FluentWidget):
             if reczne:
                 self._pokaz_ostrzezenie(
                     "Brak połączenia z GitHubem",
-                    "Nie udało się sprawdzić dostępności aktualizacji. Spróbuj ponownie później.",
+                    "Nie udało się sprawdzić aktualizacji. Sprawdź połączenie z siecią lub spróbuj ponownie później.",
                 )
             return
 
@@ -737,7 +737,7 @@ class OknoGlowne(FluentWidget):
             self.stacked_tryb.setCurrentWidget(self.strona_kolejki)
             self.lbl_tytul_glowny.setText("Tryb kolejki")
             self.lbl_podtytul_glowny.setText(
-                "Przetwarzaj wiele niezależnych zestawów nagrań z różnymi bedami za jednym razem"
+                "Przetwarzanie kilku zestawów nagrań z różnymi bedami"
             )
             self.btn_start.setText("Przetwórz kolejkę")
             self.picker_daty.hide()
@@ -861,8 +861,8 @@ class OknoGlowne(FluentWidget):
         ukl_folder.addLayout(wiersz_folder)
 
         lbl_folder_opis = CaptionLabel(
-            "Przetwarzane są wszystkie pliki MP3, WAV, FLAC, OGG, M4A oraz archiwa ZIP bezpośrednio w wybranym folderze. "
-            "Możesz też przeciągnąć folder lub pliki na tę kartę.",
+            "Obsługuje pliki MP3, WAV, FLAC, OGG, M4A i ZIP z tego folderu (bez podfolderów). "
+            "Folder lub pliki można też upuścić na kartę.",
             str_folder,
         )
         lbl_folder_opis.setWordWrap(True)
@@ -877,7 +877,7 @@ class OknoGlowne(FluentWidget):
 
         self.drop_std_pliki = DropZoneWidget(
             "Przeciągnij tutaj pliki audio lub archiwa ZIP",
-            "Albo kliknij ten obszar, aby wybrać dowolną liczbę plików (połączą się alfabetycznie według nazw).",
+            "Albo kliknij, aby wybrać pliki (połączą się alfabetycznie).",
             akceptuj_foldery=True,
             parent=str_pliki,
         )
@@ -960,7 +960,7 @@ class OknoGlowne(FluentWidget):
         ukl_bed_brak.setContentsMargins(0, 4, 0, 0)
         ukl_bed_brak.setSpacing(10)
         lbl_brak_opis = CaptionLabel(
-            "Wykrywanie samej mowy mówionej (również na nieznanym podkładzie) i odfiltrowanie muzyki.",
+            "Wykrywanie wypowiedzi (także na nieznanym podkładzie) i odcinanie muzyki.",
             str_bed_brak,
         )
         lbl_brak_opis.setWordWrap(True)
@@ -1017,7 +1017,7 @@ class OknoGlowne(FluentWidget):
         self.edit_kol_pliki.setAcceptDrops(False)
         self.edit_kol_pliki.setReadOnly(True)
         self.edit_kol_pliki.setPlaceholderText(
-            "Wybierz lub przeciągnij pliki audio / archiwa ZIP (1 pozycja -> 1 plik wynikowy)..."
+            "Wybierz lub przeciągnij pliki audio albo archiwa ZIP (1 pozycja = 1 wynik)..."
         )
         self.btn_kol_pliki = PushButton(FluentIcon.FOLDER_ADD, "Wybierz pliki...", self.karta_kol_form)
         self.btn_kol_pliki.clicked.connect(self.wybierz_pliki_kolejki)
@@ -1077,7 +1077,7 @@ class OknoGlowne(FluentWidget):
         ukl_kb.setContentsMargins(0, 2, 0, 0)
         ukl_kb.setSpacing(10)
         ukl_kb.addWidget(
-            CaptionLabel("Wykrywanie samej mowy mówionej (bez pliku podkładu).", str_kb), 1
+            CaptionLabel("Wykrywanie samych wypowiedzi (bez pliku podkładu).", str_kb), 1
         )
         self.edit_kol_brak_sufiks = LineEdit(str_kb)
         self.edit_kol_brak_sufiks.setAcceptDrops(False)
@@ -1363,7 +1363,7 @@ class OknoGlowne(FluentWidget):
             "Otwórz opis",
             FluentIcon.INFO,
             "Informacje o parametrach detekcji",
-            "Szczegółowe objaśnienie algorytmu Log-CQT, kanału Side oraz trybu bez beda",
+            "Opis progu podobieństwa, kanału Side, scalania przerw i trybu bez beda",
             grupa_sys,
         )
         karta_info.clicked.connect(self.pokaz_info_parametry)
@@ -1411,8 +1411,8 @@ class OknoGlowne(FluentWidget):
         kol_o_prog.addLayout(wiersz_nazwa_ver)
 
         lbl_opis_app = BodyLabel(
-            "Automatyczne wyodrębnianie wypowiedzi z nagrań radiowych oraz archiwów ZIP "
-            "z obsługą bedów, trybu kolejki i eksportu projektów REAPER (.rpp).",
+            "Wycina wypowiedzi z nagrań radiowych i archiwów ZIP. "
+            "Obsługuje bedy, kolejkę i eksport projektów REAPER (.rpp).",
             karta_o_prog,
         )
         lbl_opis_app.setWordWrap(True)
@@ -1834,7 +1834,7 @@ class OknoGlowne(FluentWidget):
         self.standard_wybrane_pliki = []
         self.drop_std_pliki.ustaw_tekst(
             "Przeciągnij tutaj pliki audio lub archiwa ZIP",
-            "Albo kliknij ten obszar, aby wybrać dowolną liczbę plików (połączą się alfabetycznie według nazw).",
+            "Albo kliknij, aby wybrać pliki (połączą się alfabetycznie).",
         )
         self._odswiez_licznik_folderu_standard()
 
@@ -2357,7 +2357,7 @@ class OknoGlowne(FluentWidget):
             self._pokaz_info("Puste logi", "Brak treści do skopiowania.")
             return
         QApplication.clipboard().setText(tekst)
-        self._pokaz_sukces("Skopiowano", "Zawartość logów trafiła do schowka.")
+        self._pokaz_sukces("Skopiowano", "Logi są w schowku.")
 
     def _wyczysc_logi(self):
         self.pole_logow.clear()
@@ -2372,9 +2372,8 @@ class OknoGlowne(FluentWidget):
 
         zgoda = self._zapytaj_tak_nie(
             "Reset do ustawień fabrycznych",
-            "Czy na pewno chcesz zresetować program do ustawień fabrycznych?\n\n"
-            "Spowoduje to usunięcie wszystkich zapisanych własnych bedów, wyczyszczenie kolejki "
-            "oraz przywrócenie domyślnych ścieżek i parametrów detekcji.",
+            "Zresetować ustawienia do domyślnych?\n\n"
+            "Usunie to własne bedy, wyczyści kolejkę i przywróci domyślne ścieżki, parametry oraz skróty.",
             tekst_tak="Resetuj",
         )
         if not zgoda:

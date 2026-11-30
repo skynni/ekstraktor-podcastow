@@ -148,14 +148,13 @@ OPIS_PARAMETROW_DETEKCJI = [
         "inne utwory i jingle, ale może pominąć wejścia z bardzo cichym bedem.\n"
         "- Niższa wartość (np. 0.25 - 0.30): wyłapuje więcej wejść na bardzo cichym bedzie "
         "lub w trybie mono, ale zwiększa ryzyko przepuszczenia innych nagrań.\n"
-        "Wskazówka: rozwiń sekcję Ustawienia zaawansowane podczas testu, aby zobaczyć dokładne wartości "
-        "podobieństwa dla swoich wejść oraz innych utworów.",
+        "Wartości podobieństwa dla swoich wejść i innych utworów sprawdzisz w logach w Ustawieniach zaawansowanych.",
     ),
     (
         "2. Kanał Side (L - R)",
         "Odejmuje kanał prawy od lewego przed analizą podkładu. Ponieważ głos prowadzącego "
         "zazwyczaj znajduje się w centrum panoramy (mono), ta operacja niemal całkowicie "
-        "wycisza mowę i zostawia sam stereofoniczny bed. Ułatwia to jego rozpoznanie.\n"
+        "wycisza mowę i zostawia sam stereofoniczny bed.\n"
         "- Zostaw włączone dla standardowych nagrań stereo.\n"
         "- Wyłącz, jeśli Twoje nagrania lub plik z bedem są zapisane w mono (wtedy kanał "
         "Side jest pusty i detekcja nie zadziała).",
@@ -164,11 +163,11 @@ OPIS_PARAMETROW_DETEKCJI = [
         "3. Scalanie krótkich przerw na tym samym bedzie",
         "Jeśli prowadzący zrobi krótki oddech lub pauzę (do 4 s), a podkład gra dalej "
         "w tej samej synchronizacji, program łączy takie fragmenty w jedno ciągłe wejście "
-        "zamiast ciąć je na drobne kawałki ze sztuczną ciszą w środku. Dodatkowo delikatnie "
-        "wygładza krawędzie (150 ms marginesu + 25 ms fade), aby uniknąć trzasków i uciętych liter.",
+        "zamiast ciąć je na drobne kawałki ze sztuczną ciszą w środku. Na krawędziach dodaje "
+        "150 ms marginesu i 25 ms fade, żeby uniknąć trzasków i uciętych końcówek słów.",
     ),
     (
-        "4. Brak beda (wykrywanie samej mowy mówionej)",
+        "4. Brak beda (wykrywanie samych wypowiedzi)",
         "Gdy nie wskazujesz konkretnego pliku beda, program wykrywa segmenty mowy i ocenia "
         "ich charakter (dominacja głosu w centrum panoramy stereo, pasmo mowy 150-3500 Hz, "
         "dynamika sylabiczna i niski poziom subbasu), aby wyłapać wypowiedzi prowadzącego "

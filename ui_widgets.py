@@ -490,8 +490,8 @@ class OknoZakonczeniaDialog(MessageBoxBase):
             self.viewLayout.addWidget(self.lista_plikow)
 
             podpowiedz = CaptionLabel(
-                "Kliknij dwukrotnie plik na liście, aby go od razu odsłuchać. "
-                "'Popraw w Reaper' wygeneruje projekt .rpp z oryginalnymi nagraniami i markerami.",
+                "Dwuklik na pliku uruchamia odsłuch. "
+                "'Popraw w Reaper' tworzy projekt .rpp z oryginalnymi nagraniami i markerami.",
                 self,
             )
             podpowiedz.setWordWrap(True)
@@ -697,7 +697,7 @@ class UstawieniaZaawansowaneCard(CardWidget):
         self.pole_logow.setFont(QFont("Consolas", 9))
         self.pole_logow.setMinimumHeight(190)
         self.pole_logow.setPlaceholderText(
-            "Szczegółowe logi z przetwarzania i wartości podobieństwa pojawią się tutaj..."
+            "Logi przetwarzania i wartości podobieństwa..."
         )
         ukl_tresc.addWidget(self.pole_logow)
 
@@ -1178,7 +1178,7 @@ class OknoEdycjiPozycjiKolejkiDialog(MessageBoxBase):
         ukl_brak.setContentsMargins(0, 4, 0, 0)
         ukl_brak.setSpacing(10)
         ukl_brak.addWidget(
-            CaptionLabel("Wykrywanie samej mowy mówionej (bez pliku podkładu).", str_brak), 1
+            CaptionLabel("Wykrywanie samych wypowiedzi (bez pliku podkładu).", str_brak), 1
         )
         self.edit_brak_sufiks = LineEdit(str_brak)
         self.edit_brak_sufiks.setText(DOMYSLNY_SUFIKS_BRAK_BEDA)
