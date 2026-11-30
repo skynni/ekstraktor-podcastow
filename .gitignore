@@ -13,8 +13,9 @@ __pycache__/
 nagrania/
 wyniki/
 
-# Lokalna konfiguracja własnych bedów (zawiera lokalne ścieżki do plików)
+# Lokalna konfiguracja własnych bedów i ustawień UI (zawiera lokalne ścieżki/motyw)
 bedy_uzytkownika.json
+ustawienia_ui.json
 
 # Artefakty budowania i gotowe paczki portable (do publikacji w GitHub Releases)
 build/

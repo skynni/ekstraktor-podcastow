@@ -1,0 +1,855 @@
+import os
+import threading
+
+from PySide6.QtCore import QDate, QPoint, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QListWidget,
+    QListWidgetItem,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import (
+    BodyLabel,
+    CalendarPicker,
+    CaptionLabel,
+    CardWidget,
+    DoubleSpinBox,
+    FluentIcon,
+    IconWidget,
+    MessageBoxBase,
+    PlainTextEdit,
+    PrimaryPushButton,
+    PushButton,
+    StateToolTip,
+    StrongBodyLabel,
+    SubtitleLabel,
+    SwitchButton,
+    Theme,
+    ToolTipFilter,
+    ToolTipPosition,
+    TransparentToolButton,
+    isDarkTheme,
+)
+from qfluentwidgets.components.date_time.calendar_view import CalendarView
+
+from audio_engine import (
+    AnalizaPrzerwana,
+    OPIS_PARAMETROW_DETEKCJI,
+    ROZSZERZENIA_WEJSCIOWE,
+    odmien_pliki,
+)
+
+
+def wydobadz_upuszczone_sciezki(mime_data):
+    """Rozdziela upuszczone lokalne ścieżki na poprawne pliki, foldery i nieobsługiwane pliki."""
+    if not mime_data.hasUrls():
+        return [], [], []
+    pliki_ok = []
+    foldery = []
+    nieobslugiwane = []
+    for url in mime_data.urls():
+        if not url.isLocalFile():
+            continue
+        sciezka = os.path.abspath(url.toLocalFile())
+        if os.path.isdir(sciezka):
+            foldery.append(sciezka)
+        elif os.path.isfile(sciezka):
+            if sciezka.lower().endswith(ROZSZERZENIA_WEJSCIOWE):
+                pliki_ok.append(sciezka)
+            else:
+                nieobslugiwane.append(sciezka)
+    return pliki_ok, foldery, nieobslugiwane
+
+
+class DropZoneWidget(QFrame):
+    """Obszar obsługujący przeciąganie plików audio, archiwów ZIP oraz folderów."""
+
+    pliki_upuszczone = Signal(list, int)
+    folder_upuszczony = Signal(str)
+    blad_upuszczenia = Signal(str, str)
+    kliknieto = Signal()
+
+    def __init__(self, tekst_glowny, tekst_pomocniczy, akceptuj_foldery=True, parent=None):
+        super().__init__(parent)
+        self._akceptuj_foldery = akceptuj_foldery
+        self._aktywne_przeciaganie = False
+        self.setAcceptDrops(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(88)
+
+        uklad = QHBoxLayout(self)
+        uklad.setContentsMargins(18, 14, 18, 14)
+        uklad.setSpacing(14)
+
+        self.ikona = IconWidget(FluentIcon.FOLDER_ADD, self)
+        self.ikona.setFixedSize(28, 28)
+        uklad.addWidget(self.ikona)
+
+        kolumna = QVBoxLayout()
+        kolumna.setSpacing(2)
+        self.etykieta_glowna = StrongBodyLabel(tekst_glowny, self)
+        self.etykieta_pomocnicza = CaptionLabel(tekst_pomocniczy, self)
+        self.etykieta_pomocnicza.setWordWrap(True)
+        kolumna.addWidget(self.etykieta_glowna)
+        kolumna.addWidget(self.etykieta_pomocnicza)
+        uklad.addLayout(kolumna, 1)
+
+        self.odswiez_styl()
+
+    def ustaw_tekst(self, tekst_glowny, tekst_pomocniczy):
+        self.etykieta_glowna.setText(tekst_glowny)
+        self.etykieta_pomocnicza.setText(tekst_pomocniczy)
+
+    def odswiez_styl(self):
+        ciemny = isDarkTheme()
+        if self._aktywne_przeciaganie:
+            ramka = "#4CC2FF" if ciemny else "#0067C0"
+            tlo = "rgba(76, 194, 255, 0.12)" if ciemny else "rgba(0, 103, 192, 0.08)"
+        else:
+            ramka = "rgba(255, 255, 255, 0.16)" if ciemny else "rgba(0, 0, 0, 0.16)"
+            tlo = "rgba(255, 255, 255, 0.03)" if ciemny else "rgba(0, 0, 0, 0.02)"
+
+        self.setStyleSheet(
+            f"DropZoneWidget {{"
+            f"  border: 1.5px dashed {ramka};"
+            f"  border-radius: 8px;"
+            f"  background-color: {tlo};"
+            f"}}"
+        )
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            self.kliknieto.emit()
+        super().mousePressEvent(event)
+
+    def dragEnterEvent(self, event):
+        if not self.isEnabled():
+            event.ignore()
+            return
+        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(event.mimeData())
+        if pliki or foldery or nieobslugiwane:
+            self._aktywne_przeciaganie = True
+            self.odswiez_styl()
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self._aktywne_przeciaganie = False
+        self.odswiez_styl()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        self._aktywne_przeciaganie = False
+        self.odswiez_styl()
+        if not self.isEnabled():
+            event.ignore()
+            return
+
+        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(event.mimeData())
+        if pliki:
+            unikalne = sorted(dict.fromkeys(pliki), key=lambda p: os.path.basename(p))
+            self.pliki_upuszczone.emit(unikalne, len(nieobslugiwane))
+            event.acceptProposedAction()
+            return
+        if foldery:
+            if self._akceptuj_foldery:
+                self.folder_upuszczony.emit(foldery[0])
+            else:
+                self.blad_upuszczenia.emit(
+                    "Nieobsługiwane źródło",
+                    "Przeciągnij pliki audio lub archiwa ZIP zamiast folderu.",
+                )
+            event.acceptProposedAction()
+            return
+        if nieobslugiwane:
+            self.blad_upuszczenia.emit(
+                "Nieobsługiwany format pliku",
+                "Obsługiwane formaty to: MP3, WAV, FLAC, OGG, M4A oraz ZIP.",
+            )
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+
+class DropOverlayWidget(QFrame):
+    """Półprzezroczysta nakładka z ikoną sygnalizująca strefę upuszczania plików."""
+
+    najechano = Signal()
+    opuszczono = Signal()
+    zakonczono_drop = Signal()
+
+    def __init__(self, tekst_zachety, tekst_aktywny, tekst_pomocniczy, on_drop_mime, parent=None):
+        super().__init__(parent)
+        self._tekst_zachety = tekst_zachety
+        self._tekst_aktywny = tekst_aktywny
+        self._on_drop_mime = on_drop_mime
+        self._podswietlony = False
+        self.setAcceptDrops(True)
+
+        uklad = QVBoxLayout(self)
+        uklad.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        uklad.setContentsMargins(16, 12, 16, 12)
+        uklad.setSpacing(6)
+
+        self.ikona = IconWidget(FluentIcon.DOWNLOAD, self)
+        self.ikona.setFixedSize(36, 36)
+        uklad.addWidget(self.ikona, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.lbl_glowny = StrongBodyLabel(tekst_zachety, self)
+        self.lbl_glowny.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        uklad.addWidget(self.lbl_glowny)
+
+        self.lbl_pomoc = CaptionLabel(tekst_pomocniczy, self)
+        self.lbl_pomoc.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_pomoc.setWordWrap(True)
+        uklad.addWidget(self.lbl_pomoc)
+
+        self.odswiez_styl()
+        self.hide()
+
+    def ustaw_podswietlenie(self, aktywne):
+        self._podswietlony = bool(aktywne)
+        self.lbl_glowny.setText(self._tekst_aktywny if self._podswietlony else self._tekst_zachety)
+        self.odswiez_styl()
+
+    def odswiez_styl(self):
+        ciemny = isDarkTheme()
+        if self._podswietlony:
+            ramka = "#4CC2FF" if ciemny else "#0078D4"
+            tlo = "rgba(16, 52, 82, 0.93)" if ciemny else "rgba(226, 241, 255, 0.95)"
+        else:
+            ramka = "rgba(255, 255, 255, 0.35)" if ciemny else "rgba(0, 0, 0, 0.28)"
+            tlo = "rgba(32, 32, 32, 0.90)" if ciemny else "rgba(248, 250, 252, 0.93)"
+
+        self.setStyleSheet(
+            f"DropOverlayWidget {{"
+            f"  border: 2px dashed {ramka};"
+            f"  border-radius: 8px;"
+            f"  background-color: {tlo};"
+            f"}}"
+        )
+
+    def dragEnterEvent(self, event):
+        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(event.mimeData())
+        if pliki or foldery or nieobslugiwane:
+            self.najechano.emit()
+            self.ustaw_podswietlenie(True)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event):
+        self.ustaw_podswietlenie(False)
+        self.opuszczono.emit()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        self.ustaw_podswietlenie(False)
+        self.zakonczono_drop.emit()
+        if self._on_drop_mime(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+
+class KartaZUpuszczaniem(CardWidget):
+    """CardWidget przyjmujący przeciągane pliki z pełnoobszarową nakładką i podświetleniem."""
+
+    def __init__(
+        self,
+        on_pliki,
+        on_folder=None,
+        on_blad=None,
+        tekst_zachety="Przeciągnij pliki tutaj",
+        tekst_aktywny="Puść tutaj, aby dodać pliki",
+        tekst_pomocniczy="Obsługiwane formaty: MP3, WAV, FLAC, OGG, M4A oraz archiwa ZIP",
+        on_drag_enter_okno=None,
+        on_drag_leave_okno=None,
+        on_drop_zakonczony=None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._on_pliki = on_pliki
+        self._on_folder = on_folder
+        self._on_blad = on_blad
+        self._on_drag_enter_okno = on_drag_enter_okno
+        self._on_drag_leave_okno = on_drag_leave_okno
+        self._on_drop_zakonczony = on_drop_zakonczony
+        self.setAcceptDrops(True)
+
+        self.overlay = DropOverlayWidget(
+            tekst_zachety=tekst_zachety,
+            tekst_aktywny=tekst_aktywny,
+            tekst_pomocniczy=tekst_pomocniczy,
+            on_drop_mime=self.obsluz_upuszczenie_mime,
+            parent=self,
+        )
+        if on_drag_enter_okno is not None:
+            self.overlay.najechano.connect(on_drag_enter_okno)
+        if on_drag_leave_okno is not None:
+            self.overlay.opuszczono.connect(on_drag_leave_okno)
+        if on_drop_zakonczony is not None:
+            self.overlay.zakonczono_drop.connect(on_drop_zakonczony)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.overlay.setGeometry(self.rect())
+
+    def pokaz_overlay(self, podswietlony=False):
+        if not self.isEnabled():
+            return
+        self.overlay.setGeometry(self.rect())
+        self.overlay.ustaw_podswietlenie(podswietlony)
+        self.overlay.raise_()
+        self.overlay.show()
+
+    def ukryj_overlay(self):
+        self.overlay.ustaw_podswietlenie(False)
+        self.overlay.hide()
+
+    def odswiez_styl_overlay(self):
+        self.overlay.odswiez_styl()
+
+    def obsluz_upuszczenie_mime(self, mime_data):
+        if not self.isEnabled():
+            return False
+        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(mime_data)
+        if pliki:
+            unikalne = sorted(dict.fromkeys(pliki), key=lambda p: os.path.basename(p))
+            self._on_pliki(unikalne, len(nieobslugiwane))
+            return True
+        if foldery:
+            if self._on_folder is not None:
+                self._on_folder(foldery[0])
+            elif self._on_blad is not None:
+                self._on_blad(
+                    "Nieobsługiwane źródło",
+                    "W trybie kolejki przeciągnij pliki audio lub archiwa ZIP zamiast folderu.",
+                )
+            return True
+        if nieobslugiwane:
+            if self._on_blad is not None:
+                self._on_blad(
+                    "Nieobsługiwany format pliku",
+                    "Obsługiwane formaty to: MP3, WAV, FLAC, OGG, M4A oraz ZIP.",
+                )
+            return True
+        return False
+
+    def dragEnterEvent(self, event):
+        if not self.isEnabled():
+            event.ignore()
+            return
+        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(event.mimeData())
+        if pliki or foldery or nieobslugiwane:
+            if self._on_drag_enter_okno is not None:
+                self._on_drag_enter_okno()
+            self.pokaz_overlay(podswietlony=True)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        if not self.overlay.isVisible():
+            self.ukryj_overlay()
+        if self._on_drag_leave_okno is not None:
+            self._on_drag_leave_okno()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        if self._on_drop_zakonczony is not None:
+            self._on_drop_zakonczony()
+        else:
+            self.ukryj_overlay()
+        if self.obsluz_upuszczenie_mime(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+
+class OknoParametrowDialog(MessageBoxBase):
+    """Fluent okno z objaśnieniem parametrów detekcji."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.widget.setMinimumWidth(560)
+        self.widget.setMaximumWidth(640)
+
+        tytul = SubtitleLabel("Informacje o parametrach detekcji", self)
+        self.viewLayout.addWidget(tytul)
+
+        obszar = QScrollArea(self)
+        obszar.setWidgetResizable(True)
+        obszar.setFrameShape(QFrame.Shape.NoFrame)
+        obszar.setStyleSheet("QScrollArea { background: transparent; }")
+        obszar.setMinimumHeight(340)
+        obszar.setMaximumHeight(440)
+
+        kontener = QWidget()
+        kontener.setStyleSheet("QWidget { background: transparent; }")
+        uklad = QVBoxLayout(kontener)
+        uklad.setContentsMargins(0, 4, 8, 4)
+        uklad.setSpacing(12)
+
+        for naglowek, tresc in OPIS_PARAMETROW_DETEKCJI:
+            karta = CardWidget(kontener)
+            uklad_karty = QVBoxLayout(karta)
+            uklad_karty.setContentsMargins(14, 12, 14, 12)
+            uklad_karty.setSpacing(6)
+
+            lbl_naglowek = StrongBodyLabel(naglowek, karta)
+            lbl_tresc = BodyLabel(tresc, karta)
+            lbl_tresc.setWordWrap(True)
+
+            uklad_karty.addWidget(lbl_naglowek)
+            uklad_karty.addWidget(lbl_tresc)
+            uklad.addWidget(karta)
+
+        uklad.addStretch(1)
+        obszar.setWidget(kontener)
+        self.viewLayout.addWidget(obszar)
+
+        self.yesButton.setText("Zamknij")
+        self.cancelButton.hide()
+
+
+class OknoZakonczeniaDialog(MessageBoxBase):
+    """Fluent okno podsumowania po zakończeniu analizy z akcją 'Popraw w Reaper'."""
+
+    def __init__(
+        self,
+        podsumowanie,
+        folder_wy,
+        zapisane_pliki,
+        projekty_reaper,
+        on_otworz_folder,
+        on_popraw_reaper,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._folder_wy = folder_wy
+        self._projekty_reaper = projekty_reaper or []
+        self._on_otworz_folder = on_otworz_folder
+        self._on_popraw_reaper = on_popraw_reaper
+
+        self.widget.setMinimumWidth(520)
+
+        tytul = SubtitleLabel("Analiza zakończona", self)
+        opis = BodyLabel(
+            f"{podsumowanie}\nZapisano: {odmien_pliki(len(zapisane_pliki))}.", self
+        )
+        opis.setWordWrap(True)
+
+        self.viewLayout.addWidget(tytul)
+        self.viewLayout.addWidget(opis)
+
+        if zapisane_pliki:
+            lista = QListWidget(self)
+            lista.setMaximumHeight(130)
+            lista.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            lista.setStyleSheet(
+                "QListWidget { border-radius: 6px; padding: 4px; background: rgba(128,128,128,0.08); }"
+            )
+            for sciezka in zapisane_pliki:
+                lista.addItem(QListWidgetItem(os.path.basename(sciezka)))
+            self.viewLayout.addWidget(lista)
+
+            podpowiedz = CaptionLabel(
+                "Kliknięcie 'Popraw w Reaper' wygeneruje projekt .rpp z oryginalnymi nagraniami i markerami.",
+                self,
+            )
+            podpowiedz.setWordWrap(True)
+            self.viewLayout.addWidget(podpowiedz)
+
+        # Własny zestaw przycisków w stopce dialogu
+        self.yesButton.hide()
+        self.cancelButton.hide()
+
+        self.przycisk_folder = PrimaryPushButton(FluentIcon.FOLDER, "Odsłuchaj", self)
+        self.przycisk_folder.clicked.connect(lambda: self._on_otworz_folder(self._folder_wy))
+
+        self.przycisk_reaper = PushButton(FluentIcon.EDIT, "Popraw w Reaper", self)
+        self.przycisk_reaper.setEnabled(bool(self._projekty_reaper))
+        self.przycisk_reaper.clicked.connect(self._klik_reaper)
+
+        self.przycisk_ok = PushButton("Zamknij", self)
+        self.przycisk_ok.clicked.connect(self.accept)
+
+        self.buttonLayout.addWidget(self.przycisk_folder, 1)
+        self.buttonLayout.addWidget(self.przycisk_reaper, 1)
+        self.buttonLayout.addWidget(self.przycisk_ok, 0)
+
+    def _klik_reaper(self):
+        self._on_popraw_reaper(self._projekty_reaper, self._folder_wy, self)
+
+
+class _KlikalnyNaglowek(QWidget):
+    kliknieto = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.kliknieto.emit()
+        super().mouseReleaseEvent(event)
+
+
+class UstawieniaZaawansowaneCard(CardWidget):
+    """Domyślnie zwinięta karta łącząca parametry detekcji oraz podgląd logów analizy."""
+
+    zmieniono_rozwiniecie = Signal(bool)
+
+    def __init__(
+        self,
+        prog,
+        uzyj_side,
+        scalaj_przerwy,
+        on_prog,
+        on_side,
+        on_scalaj,
+        on_info,
+        on_kopiuj_logi,
+        on_wyczysc_logi,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._rozwiniete = False
+
+        uklad = QVBoxLayout(self)
+        uklad.setContentsMargins(18, 12, 18, 12)
+        uklad.setSpacing(0)
+
+        # Nagłówek (klikalny cały wiersz)
+        self.naglowek = _KlikalnyNaglowek(self)
+        ukl_nagl = QHBoxLayout(self.naglowek)
+        ukl_nagl.setContentsMargins(0, 2, 0, 2)
+        ukl_nagl.setSpacing(12)
+
+        ikona = IconWidget(FluentIcon.SETTING, self.naglowek)
+        ikona.setFixedSize(18, 18)
+        ukl_nagl.addWidget(ikona)
+
+        kol_tytul = QVBoxLayout()
+        kol_tytul.setSpacing(2)
+        kol_tytul.addWidget(StrongBodyLabel("Ustawienia zaawansowane", self.naglowek))
+        self.lbl_podsumowanie = CaptionLabel("", self.naglowek)
+        self.lbl_podsumowanie.setWordWrap(True)
+        kol_tytul.addWidget(self.lbl_podsumowanie)
+        ukl_nagl.addLayout(kol_tytul, 1)
+
+        self.btn_rozwin = TransparentToolButton(FluentIcon.CHEVRON_RIGHT_MED, self.naglowek)
+        self.btn_rozwin.setToolTip("Rozwiń lub zwiń ustawienia zaawansowane")
+        self.btn_rozwin.clicked.connect(self.przelacz)
+        ukl_nagl.addWidget(self.btn_rozwin)
+
+        self.naglowek.kliknieto.connect(self.przelacz)
+        uklad.addWidget(self.naglowek)
+
+        # Zawartość rozwijana (domyślnie ukryta)
+        self.tresc = QWidget(self)
+        ukl_tresc = QVBoxLayout(self.tresc)
+        ukl_tresc.setContentsMargins(0, 12, 0, 4)
+        ukl_tresc.setSpacing(12)
+
+        ukl_tresc.addWidget(self._separator())
+
+        # Sekcja 1: Parametry detekcji
+        wiersz_nagl_param = QHBoxLayout()
+        wiersz_nagl_param.addWidget(StrongBodyLabel("Parametry detekcji", self.tresc))
+        wiersz_nagl_param.addStretch(1)
+        btn_info = TransparentToolButton(FluentIcon.INFO, self.tresc)
+        btn_info.setToolTip("Wyjaśnienie parametrów detekcji")
+        btn_info.clicked.connect(on_info)
+        wiersz_nagl_param.addWidget(btn_info)
+        ukl_tresc.addLayout(wiersz_nagl_param)
+
+        wiersz_param_1 = QHBoxLayout()
+        wiersz_param_1.setSpacing(16)
+        wiersz_param_1.addWidget(BodyLabel("Próg podobieństwa:", self.tresc))
+        self.spin_prog = DoubleSpinBox(self.tresc)
+        self.spin_prog.setRange(0.05, 0.95)
+        self.spin_prog.setSingleStep(0.05)
+        self.spin_prog.setDecimals(2)
+        self.spin_prog.setValue(prog)
+        self.spin_prog.setFixedWidth(120)
+        self.spin_prog.valueChanged.connect(on_prog)
+        wiersz_param_1.addWidget(self.spin_prog)
+        wiersz_param_1.addSpacing(12)
+
+        self.sw_side = SwitchButton(self.tresc)
+        self.sw_side.setOnText("Kanał Side (L - R)")
+        self.sw_side.setOffText("Kanał Side (L - R)")
+        self.sw_side.setChecked(uzyj_side)
+        self.sw_side.setToolTip(
+            "Odejmuje kanał prawy od lewego (wycina głos mono ze środka panoramy stereo)"
+        )
+        self.sw_side.checkedChanged.connect(on_side)
+        wiersz_param_1.addWidget(self.sw_side)
+        wiersz_param_1.addStretch(1)
+        ukl_tresc.addLayout(wiersz_param_1)
+
+        wiersz_param_2 = QHBoxLayout()
+        self.sw_scalaj = SwitchButton(self.tresc)
+        self.sw_scalaj.setOnText("Scalaj krótkie przerwy na tym samym bedzie")
+        self.sw_scalaj.setOffText("Scalaj krótkie przerwy na tym samym bedzie")
+        self.sw_scalaj.setChecked(scalaj_przerwy)
+        self.sw_scalaj.setToolTip(
+            "Łączy przerwy do 4 s przy ciągłym podkładzie i wygładza krawędzie (150 ms + 25 ms fade)"
+        )
+        self.sw_scalaj.checkedChanged.connect(on_scalaj)
+        wiersz_param_2.addWidget(self.sw_scalaj)
+        wiersz_param_2.addStretch(1)
+        ukl_tresc.addLayout(wiersz_param_2)
+
+        ukl_tresc.addWidget(self._separator())
+
+        # Sekcja 2: Logi analizy
+        wiersz_nagl_logi = QHBoxLayout()
+        wiersz_nagl_logi.addWidget(StrongBodyLabel("Logi analizy", self.tresc))
+        wiersz_nagl_logi.addStretch(1)
+        btn_kopiuj = PushButton(FluentIcon.COPY, "Kopiuj logi", self.tresc)
+        btn_kopiuj.clicked.connect(on_kopiuj_logi)
+        btn_wyczysc = PushButton(FluentIcon.BROOM, "Wyczyść", self.tresc)
+        btn_wyczysc.clicked.connect(on_wyczysc_logi)
+        wiersz_nagl_logi.addWidget(btn_kopiuj)
+        wiersz_nagl_logi.addWidget(btn_wyczysc)
+        ukl_tresc.addLayout(wiersz_nagl_logi)
+
+        self.pole_logow = PlainTextEdit(self.tresc)
+        self.pole_logow.setReadOnly(True)
+        self.pole_logow.setFont(QFont("Consolas", 9))
+        self.pole_logow.setMinimumHeight(190)
+        self.pole_logow.setPlaceholderText(
+            "Szczegółowe logi z przetwarzania i wartości podobieństwa pojawią się tutaj..."
+        )
+        ukl_tresc.addWidget(self.pole_logow)
+
+        self.tresc.setVisible(False)
+        uklad.addWidget(self.tresc)
+
+        self.odswiez_podsumowanie(prog, uzyj_side, scalaj_przerwy)
+
+    def _separator(self):
+        linia = QFrame(self.tresc)
+        linia.setFrameShape(QFrame.Shape.HLine)
+        linia.setStyleSheet("QFrame { color: rgba(128, 128, 128, 0.22); max-height: 1px; }")
+        return linia
+
+    def odswiez_podsumowanie(self, prog, uzyj_side, scalaj_przerwy):
+        side_txt = "Wł." if uzyj_side else "Wył."
+        scalaj_txt = "Wł." if scalaj_przerwy else "Wył."
+        self.lbl_podsumowanie.setText(
+            f"Parametry detekcji (próg: {prog:.2f}, Side: {side_txt}, scalanie: {scalaj_txt}) oraz logi analizy"
+        )
+
+    def czy_rozwiniete(self):
+        return self._rozwiniete
+
+    def ustaw_rozwiniete(self, stan):
+        stan = bool(stan)
+        if self._rozwiniete == stan:
+            return
+        self._rozwiniete = stan
+        self.tresc.setVisible(stan)
+        self.btn_rozwin.setIcon(
+            FluentIcon.CHEVRON_DOWN_MED if stan else FluentIcon.CHEVRON_RIGHT_MED
+        )
+        self.zmieniono_rozwiniecie.emit(stan)
+
+    def przelacz(self):
+        self.ustaw_rozwiniete(not self._rozwiniete)
+
+
+class WyborDatyPicker(CalendarPicker):
+    """CalendarPicker z polskim tekstem domyślnym i otwieraniem w górę przy dolnej krawędzi."""
+
+    zresetowano = Signal()
+
+    DOMYSLNY_TEKST = "Ustaw datę w nazwie"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDateFormat("yyyy.MM.dd")
+        self.setResetEnabled(True)
+        self.setText(self.DOMYSLNY_TEKST)
+        self.setMinimumWidth(195)
+        self.setFixedHeight(38)
+        self.setToolTip(
+            "Domyślnie data w nazwie pliku wynikowego jest pobierana automatycznie z pliku wejściowego.\n"
+            "Kliknij, aby ręcznie ustawić własną datę."
+        )
+        self.installEventFilter(ToolTipFilter(self, showDelay=250, position=ToolTipPosition.TOP))
+
+    def reset(self):
+        self._date = QDate()
+        self.setText(self.DOMYSLNY_TEKST)
+        self.setProperty("hasDate", False)
+        self.setStyle(QApplication.style())
+        self.update()
+        self.zresetowano.emit()
+
+    def pobierz_date_str(self):
+        if self.date.isValid():
+            return self.date.toString("yyyy.MM.dd")
+        return None
+
+    def _showCalendarView(self):
+        view = CalendarView(self.window())
+        view.setResetEnabled(self.isRestEnabled())
+        view.resetted.connect(self.reset)
+        view.dateChanged.connect(self._onDateChanged)
+
+        if self.date.isValid():
+            view.setDate(self.date)
+
+        rozmiar = view.sizeHint()
+        x = int(self.width() / 2 - rozmiar.width() / 2)
+        global_dol = self.mapToGlobal(QPoint(x, self.height() + 4))
+        ekran = QApplication.screenAt(global_dol) or QApplication.primaryScreen()
+
+        if ekran and (global_dol.y() + rozmiar.height() > ekran.availableGeometry().bottom()):
+            pozycja = self.mapToGlobal(QPoint(x, -rozmiar.height() - 6))
+        else:
+            pozycja = global_dol
+
+        view.exec(pozycja)
+
+
+class DymekPostepuAnalizy(StateToolTip):
+    """StateToolTip w prawym górnym rogu: kręcące się strzałki -> ptaszek (sukces) lub X (przerwanie/błąd)."""
+
+    def __init__(self, tytul, tresc, parent=None):
+        self._stan = "trwa"
+        super().__init__(tytul, tresc, parent)
+        self.dopasuj_rozmiar_i_pozycje()
+
+    def dopasuj_rozmiar_i_pozycje(self):
+        self.titleLabel.adjustSize()
+        self.contentLabel.adjustSize()
+        szer = min(440, max(self.titleLabel.width(), self.contentLabel.width(), 220) + 72)
+        self.setFixedSize(szer, 54)
+        self.titleLabel.move(32, 9)
+        self.contentLabel.move(12, 28)
+        self.closeButton.move(self.width() - 24, 20)
+        if self.parent() is not None:
+            self.move(self.parent().width() - self.width() - 24, 46)
+
+    def ustaw_tresc(self, tresc):
+        skrot = tresc if len(tresc) <= 46 else tresc[:43] + "..."
+        self.setContent(skrot)
+        self.dopasuj_rozmiar_i_pozycje()
+
+    def zakoncz_sukcesem(self, tytul, tresc):
+        self._stan = "sukces"
+        self.isDone = True
+        self.rotateTimer.stop()
+        self.setTitle(tytul)
+        self.ustaw_tresc(tresc)
+        self.update()
+        QTimer.singleShot(1600, self._ukryj_plynnie)
+
+    def zakoncz_przerwaniem(self, tytul="Analiza przerwana", tresc="Przetwarzanie zostało przerwane."):
+        self._stan = "przerwano"
+        self.isDone = True
+        self.rotateTimer.stop()
+        self.setTitle(tytul)
+        self.ustaw_tresc(tresc)
+        self.update()
+        QTimer.singleShot(1800, self._ukryj_plynnie)
+
+    def _ukryj_plynnie(self):
+        self.rotateTimer.stop()
+        self.animation.setDuration(220)
+        self.animation.setStartValue(1)
+        self.animation.setEndValue(0)
+        self.animation.finished.connect(self.deleteLater)
+        self.animation.start()
+
+    def paintEvent(self, e):
+        QWidget.paintEvent(self, e)
+        painter = QPainter(self)
+        painter.setRenderHints(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        motyw = Theme.DARK if not isDarkTheme() else Theme.LIGHT
+
+        if self._stan == "trwa":
+            painter.translate(19, 18)
+            painter.rotate(self.rotateAngle)
+            FluentIcon.SYNC.render(painter, QRectF(-8, -8, 16, 16), motyw)
+        elif self._stan == "sukces":
+            FluentIcon.COMPLETED.render(painter, QRectF(11, 10, 16, 16), motyw)
+        else:
+            kolor_ikony = QColor("#FFFFFF") if motyw == Theme.DARK else QColor("#000000")
+            pen = QPen(kolor_ikony, 1.35)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QRectF(11.75, 10.75, 14.5, 14.5))
+            painter.drawLine(QPoint(16, 15), QPoint(22, 21))
+            painter.drawLine(QPoint(22, 15), QPoint(16, 21))
+
+
+class WatekPrzetwarzania(QThread):
+    """Wątek roboczy uruchamiający analizę standardową lub kolejkę bez blokowania GUI."""
+
+    log_signal = Signal(str)
+    postep_signal = Signal(int, int)  # (wartosc, maksimum; maksimum == -1 oznacza brak zmiany)
+    status_signal = Signal(str)
+    status_kolejki_signal = Signal(int, str)
+    zakonczono_signal = Signal(dict)
+    przerwano_signal = Signal()
+    blad_signal = Signal(str)
+
+    def __init__(self, silnik, tryb, parametry, parent=None):
+        super().__init__(parent)
+        self._silnik = silnik
+        self._tryb = tryb
+        self._parametry = parametry
+        self._flaga_przerwania = threading.Event()
+
+    def przerwij(self):
+        self._flaga_przerwania.set()
+
+    def czy_przerwano(self):
+        return self._flaga_przerwania.is_set()
+
+    def _emituj_postep(self, wartosc, maksimum=None):
+        self.postep_signal.emit(int(wartosc), -1 if maksimum is None else int(maksimum))
+
+    def run(self):
+        try:
+            if self._tryb == "standard":
+                wynik = self._silnik.wykonaj_analize_standard(
+                    **self._parametry,
+                    loguj_fn=self.log_signal.emit,
+                    postep_fn=self._emituj_postep,
+                    status_fn=self.status_signal.emit,
+                    czy_przerwano_fn=self.czy_przerwano,
+                )
+            else:
+                wynik = self._silnik.wykonaj_kolejke(
+                    **self._parametry,
+                    loguj_fn=self.log_signal.emit,
+                    postep_fn=self._emituj_postep,
+                    status_fn=self.status_signal.emit,
+                    status_pozycji_fn=self.status_kolejki_signal.emit,
+                    czy_przerwano_fn=self.czy_przerwano,
+                )
+            self.zakonczono_signal.emit(wynik)
+        except AnalizaPrzerwana:
+            self.log_signal.emit("\nPrzerwano analizę na żądanie użytkownika.")
+            self.przerwano_signal.emit()
+        except Exception as e:
+            self.log_signal.emit(f"\nBŁĄD: {e}")
+            self.blad_signal.emit(str(e))

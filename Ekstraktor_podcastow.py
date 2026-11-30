@@ -1,1649 +1,253 @@
 import os
-import re
 import sys
-import json
-import math
-import time
-import uuid
-import shutil
-import zipfile
-import tempfile
 import subprocess
-import threading
 import multiprocessing
-from datetime import datetime
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox, scrolledtext
 
-# Zabezpieczenie strumieni przed brakiem konsoli w trybie portable (--windowed)
-if sys.stdout is None:
-    sys.stdout = open(os.devnull, "w", encoding="utf-8")
-if sys.stderr is None:
-    sys.stderr = open(os.devnull, "w", encoding="utf-8")
-
-if getattr(sys, "frozen", False):
-    KATALOG_SKRYPTU = os.path.dirname(os.path.abspath(sys.executable))
-else:
-    KATALOG_SKRYPTU = os.path.dirname(os.path.abspath(__file__))
-
-# Jeśli w paczce portable dostarczono lokalny katalog modeli Keras, użyj go przed importem TF/Keras
-_KATALOG_MODELI_PORTABLE = os.path.join(KATALOG_SKRYPTU, "models")
-if os.path.isdir(os.path.join(_KATALOG_MODELI_PORTABLE, "inaSpeechSegmenter")):
-    os.environ.setdefault("KERAS_HOME", _KATALOG_MODELI_PORTABLE)
-
-import numpy as np
-import librosa
-from scipy.fft import next_fast_len
-from scipy.signal import resample_poly
-from inaSpeechSegmenter import Segmenter
-from pydub import AudioSegment
-
-# Domyślne bedy: nazwa -> {"plik": nazwa_lub_sciezka, "sufiks": sufiks, "domyslne": True}
-DOMYSLNY_BED = "Pasmo popołudniowe"
-DOMYSLNE_BEDY = {
-    "Pasmo poranne": {"plik": "BED Poranek.mp3", "sufiks": "_POR", "domyslne": True},
-    DOMYSLNY_BED: {"plik": "BED Livingroom.mp3", "sufiks": "_POP", "domyslne": True},
-}
-
-SR = 22050
-HOP_LENGTH = 512
-CQT_N_BINS = 60
-CQT_BINS_PER_OCTAVE = 12
-CQT_FMIN = librosa.note_to_hz("C2")
-MIN_RAMEK_BEDA = 5
-MIN_DLUGOSC_SEK = 0.6
-MIN_DLUGOSC_BEZ_BEDA_SEK = 1.5
-MIN_OKNO_ANALIZY_SEK = 2.0
-MAX_POJEDYNCZE_OKNO_SEK = 25.0
-OKNO_DLUGIEGO_FRAGMENTU_SEK = 15.0
-MAX_LUKA_SCALANIA_SEK = 4.0
-MAX_LUKA_SCALANIA_BEZ_BEDA_SEK = 3.0
-TOLERANCJA_SYNCHRO_BEDA_SEK = 0.6
-MARGINES_KRAWEDZI_SEK = 0.15
-FADE_KRAWEDZI_MS = 25
-ODSTEP_CISZY_MS = 300
-DOMYSLNY_PROG = 0.35
-DOMYSLNY_SIDE = True
-DOMYSLNE_SCALANIE_PRZERW = True
-DOMYSLNY_SUFIKS_BRAK_BEDA = "_MOWA"
-ROZSZERZENIA_AUDIO = (".mp3", ".wav", ".flac", ".ogg", ".m4a")
-ROZSZERZENIA_WEJSCIOWE = ROZSZERZENIA_AUDIO + (".zip",)
-FILTRY_PLIKOW_AUDIO = [
-    ("Pliki audio", " ".join(f"*{ext}" for ext in ROZSZERZENIA_AUDIO)),
-    ("Wszystkie pliki", "*.*"),
-]
-FILTRY_PLIKOW_WEJSCIOWYCH = [
-    ("Pliki audio i archiwa ZIP", " ".join(f"*{ext}" for ext in ROZSZERZENIA_WEJSCIOWE)),
-    ("Pliki audio", " ".join(f"*{ext}" for ext in ROZSZERZENIA_AUDIO)),
-    ("Archiwa ZIP", "*.zip"),
-    ("Wszystkie pliki", "*.*"),
-]
-ZNAKI_NIEDOZWOLONE_PLIKU = re.compile(r'[\\/:*?"<>|]')
-DOMYSLNY_FOLDER_WEJSCIOWY = os.path.join(KATALOG_SKRYPTU, "nagrania")
-DOMYSLNY_FOLDER_WYJSCIOWY = os.path.join(KATALOG_SKRYPTU, "wyniki")
-PLIK_KONFIGURACJI = os.path.join(KATALOG_SKRYPTU, "bedy_uzytkownika.json")
-
-
-def _skonfiguruj_srodowisko_portable():
-    katalogi_bin = [os.path.join(KATALOG_SKRYPTU, "bin")]
-    meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        katalogi_bin.append(os.path.join(meipass, "bin"))
-        katalogi_bin.append(meipass)
-
-    for katalog in katalogi_bin:
-        ffmpeg_exe = os.path.join(katalog, "ffmpeg.exe")
-        if os.path.isfile(ffmpeg_exe):
-            os.environ["PATH"] = katalog + os.pathsep + os.environ.get("PATH", "")
-            AudioSegment.converter = ffmpeg_exe
-            ffprobe_exe = os.path.join(katalog, "ffprobe.exe")
-            if os.path.isfile(ffprobe_exe):
-                AudioSegment.ffprobe = ffprobe_exe
-            break
-
-
-_skonfiguruj_srodowisko_portable()
-
-
-# --- Pomocnicze funkcje DSP i plików ---
-
-
-def waliduj_sufiks(sufiks):
-    if not sufiks:
-        return True, None
-    if ".." in sufiks or ZNAKI_NIEDOZWOLONE_PLIKU.search(sufiks):
-        return (
-            False,
-            "Sufiks zawiera niedozwolone znaki nazwy pliku (\\ / : * ? \" < > | lub ..).",
-        )
-    return True, None
-
-
-def wyciagnij_sygnal(sciezka, sr=SR, side=True):
-    y, _ = librosa.load(sciezka, sr=sr, mono=False)
-    if side and y.ndim == 2:
-        return (y[0] - y[1]).astype(np.float32)
-    if y.ndim == 2:
-        return librosa.to_mono(y).astype(np.float32)
-    return y.astype(np.float32)
-
-
-def _dekoduj_pcm_16bit(audio):
-    audio_16 = audio if audio.sample_width == 2 else audio.set_sample_width(2)
-    probki = np.frombuffer(audio_16.raw_data, dtype=np.int16).astype(np.float32) / 32768.0
-    if audio_16.channels >= 2:
-        probki = probki.reshape(-1, audio_16.channels)
-    return probki, audio_16.channels, audio_16.frame_rate
-
-
-def _resampluj_sygnal(sygnal, sr_zrodlo, sr_cel):
-    if sr_zrodlo == sr_cel or len(sygnal) == 0:
-        return sygnal.astype(np.float32, copy=False)
-    dzielnik = math.gcd(sr_zrodlo, sr_cel)
-    return resample_poly(sygnal, sr_cel // dzielnik, sr_zrodlo // dzielnik).astype(np.float32)
-
-
-def sygnal_z_audiosegment(audio, sr=SR, side=True):
-    probki, kanaly, sr_zrodlo = _dekoduj_pcm_16bit(audio)
-    if kanaly >= 2:
-        sygnal = (probki[:, 0] - probki[:, 1]) if side else np.mean(probki, axis=1)
-    else:
-        sygnal = probki
-    return _resampluj_sygnal(sygnal, sr_zrodlo, sr)
-
-
-def sygnaly_mid_side_z_audiosegment(audio, sr=SR):
-    probki, kanaly, sr_zrodlo = _dekoduj_pcm_16bit(audio)
-    if kanaly >= 2:
-        mid = _resampluj_sygnal(0.5 * (probki[:, 0] + probki[:, 1]), sr_zrodlo, sr)
-        side = _resampluj_sygnal(0.5 * (probki[:, 0] - probki[:, 1]), sr_zrodlo, sr)
-        return mid, side, True
-
-    mid = _resampluj_sygnal(probki, sr_zrodlo, sr)
-    return mid, None, False
-
-
-def _normalizuj_ramki(macierz):
-    macierz = macierz - np.mean(macierz, axis=0, keepdims=True)
-    normy = np.linalg.norm(macierz, axis=0, keepdims=True) + 1e-8
-    return macierz / normy
-
-
-def oblicz_cechy_audio(y, sr=SR):
-    # Log-CQT (5 oktaw od C2 do C7) + Delta czasowa: zachowuje harmonię, barwę oktaw i rytmikę beda
-    cqt = np.abs(
-        librosa.cqt(
-            y=y,
-            sr=sr,
-            hop_length=HOP_LENGTH,
-            n_bins=CQT_N_BINS,
-            bins_per_octave=CQT_BINS_PER_OCTAVE,
-            fmin=CQT_FMIN,
-        )
-    )
-    log_cqt = np.log1p(10.0 * cqt)
-    cechy_statyczne = _normalizuj_ramki(log_cqt)
-
-    liczba_ramek = log_cqt.shape[1]
-    szerokosc_delta = min(5, liczba_ramek if liczba_ramek % 2 == 1 else liczba_ramek - 1)
-    if szerokosc_delta < 3:
-        return cechy_statyczne.astype(np.float32)
-
-    delta = librosa.feature.delta(log_cqt, width=szerokosc_delta)
-    cechy_dynamiczne = _normalizuj_ramki(delta)
-    polaczone = np.vstack([cechy_statyczne, cechy_dynamiczne]).astype(np.float32)
-    return polaczone / np.float32(np.sqrt(2.0))
-
-
-def przygotuj_wzorzec_beda(y_podklad, sr=SR):
-    if len(y_podklad) < int(MIN_DLUGOSC_SEK * sr):
-        raise ValueError("Plik beda jest zbyt krótki lub pusty.")
-
-    cechy_beda = oblicz_cechy_audio(y_podklad, sr=sr)
-    n_bed = cechy_beda.shape[1]
-    if n_bed < MIN_RAMEK_BEDA:
-        raise ValueError("Plik beda nie zawiera wystarczającej ilości danych audio.")
-
-    # Podwojenie beda umożliwia wykrywanie wejść przechodzących przez punkt zapętlenia
-    bed_podwojony = np.concatenate([cechy_beda, cechy_beda], axis=1)
-    n_fft = next_fast_len(bed_podwojony.shape[1])
-    fft_bed = np.fft.rfft(bed_podwojony, n=n_fft, axis=1)
-    return {
-        "n_bed": n_bed,
-        "dlugosc_sek": n_bed * HOP_LENGTH / sr,
-        "n_fft": n_fft,
-        "fft_bed": fft_bed,
-    }
-
-
-def _korelacja_okna_fft(cechy_frag, wzorzec_beda):
-    n_bed = wzorzec_beda["n_bed"]
-    n_fft = wzorzec_beda["n_fft"]
-    fft_bed = wzorzec_beda["fft_bed"]
-    n_frag = cechy_frag.shape[1]
-
-    fft_frag = np.fft.rfft(cechy_frag, n=n_fft, axis=1)
-    korelacja = (
-        np.fft.irfft(np.sum(fft_bed * np.conj(fft_frag), axis=0), n=n_fft)[:n_bed] / n_frag
-    )
-    najlepszy_indeks = int(np.argmax(korelacja))
-    return float(korelacja[najlepszy_indeks]), najlepszy_indeks
-
-
-def czy_gra_podklad(y_fragment, wzorzec_beda, sr=SR, prog=DOMYSLNY_PROG):
-    if len(y_fragment) < int(MIN_DLUGOSC_SEK * sr):
-        return False, 0.0, 0.0
-
-    cechy_frag = oblicz_cechy_audio(y_fragment, sr=sr)
-    n_frag = cechy_frag.shape[1]
-    n_bed = wzorzec_beda["n_bed"]
-    if n_frag == 0 or n_bed == 0 or cechy_frag.shape[0] != wzorzec_beda["fft_bed"].shape[0]:
-        return False, 0.0, 0.0
-
-    max_pojedyncze_ramki = min(n_bed, int(MAX_POJEDYNCZE_OKNO_SEK * sr / HOP_LENGTH))
-    if n_frag <= max_pojedyncze_ramki:
-        wynik, indeks = _korelacja_okna_fft(cechy_frag, wzorzec_beda)
-        pozycja_beda_sek = indeks * HOP_LENGTH / sr
-        return wynik >= prog, wynik, pozycja_beda_sek
-
-    # Dla długich wejść (np. >25 s, dłuższych niż bed lub z opóźnionym wejściem beda)
-    # analizuj nakładające się okna 15-sekundowe
-    okno = min(n_bed, int(OKNO_DLUGIEGO_FRAGMENTU_SEK * sr / HOP_LENGTH))
-    krok = max(1, okno // 2)
-    pozycje_start = list(range(0, max(1, n_frag - okno + 1), krok))
-    if pozycje_start[-1] + okno < n_frag:
-        pozycje_start.append(n_frag - okno)
-
-    najlepszy_wynik = -1.0
-    najlepsza_pozycja_sek = 0.0
-    for st in pozycje_start:
-        wynik, indeks = _korelacja_okna_fft(cechy_frag[:, st:st + okno], wzorzec_beda)
-        if wynik > najlepszy_wynik:
-            najlepszy_wynik = wynik
-            ramka_startu = (indeks - st) % n_bed
-            najlepsza_pozycja_sek = ramka_startu * HOP_LENGTH / sr
-
-    return najlepszy_wynik >= prog, najlepszy_wynik, najlepsza_pozycja_sek
-
-
-def scal_fragmenty_na_bedzie(dopasowane_fragmenty, dlugosc_beda_sek):
-    """Łączy kolejne fragmenty mowy rozdzielone krótką przerwą, jeśli bed grał nieprzerwanie."""
-    if not dopasowane_fragmenty:
-        return []
-
-    scalone = [list(dopasowane_fragmenty[0])]
-    for start, stop, poz_beda in dopasowane_fragmenty[1:]:
-        poprz_start, poprz_stop, poprz_poz_beda = scalone[-1]
-        luka = start - poprz_stop
-        if 0.0 <= luka <= MAX_LUKA_SCALANIA_SEK and dlugosc_beda_sek > 0:
-            delta_nagranie = (start - poprz_start) % dlugosc_beda_sek
-            delta_bed = (poz_beda - poprz_poz_beda) % dlugosc_beda_sek
-            roznica = abs(delta_bed - delta_nagranie)
-            roznica = min(roznica, dlugosc_beda_sek - roznica)
-            if roznica <= TOLERANCJA_SYNCHRO_BEDA_SEK:
-                scalone[-1][1] = max(poprz_stop, stop)
-                continue
-        scalone.append([start, stop, poz_beda])
-
-    return [(s, e) for s, e, _ in scalone]
-
-
-def ocen_mowe_bez_beda(y_mid, y_side=None, sr=SR, uzyj_side=True, prog=DOMYSLNY_PROG):
-    """Ocenia, czy fragment oznaczony jako mowa to faktyczna mowa mówiona (np. wejście na nieznanym bedzie)."""
-    if len(y_mid) < int(MIN_DLUGOSC_BEZ_BEDA_SEK * sr):
-        return False, 0.0
-
-    widmo = np.abs(librosa.stft(y_mid, n_fft=2048, hop_length=HOP_LENGTH)) ** 2
-    czestotliwosci = librosa.fft_frequencies(sr=sr, n_fft=2048)
-    energia_cal = float(np.sum(widmo) + 1e-12)
-
-    udzial_mowy = float(np.sum(widmo[(czestotliwosci >= 150) & (czestotliwosci < 3500)]) / energia_cal)
-    udzial_subbasu = float(np.sum(widmo[(czestotliwosci >= 25) & (czestotliwosci < 100)]) / energia_cal)
-
-    energia_ramek = np.sum(widmo, axis=0)
-    poziom_db = 10.0 * np.log10(energia_ramek + 1e-12)
-    dynamika_db = float(np.percentile(poziom_db, 90) - np.percentile(poziom_db, 10))
-
-    ocena_pasma_mowy = float(np.clip((udzial_mowy - 0.45) / 0.45, 0.0, 1.0))
-    kara_subbasu = float(np.clip((udzial_subbasu - 0.18) / 0.25, 0.0, 1.0))
-    ocena_dynamiki = float(np.clip((dynamika_db - 5.0) / 10.0, 0.0, 1.0))
-
-    if uzyj_side and y_side is not None and len(y_side) == len(y_mid):
-        rms_mid = float(np.sqrt(np.mean(y_mid ** 2)) + 1e-8)
-        rms_side = float(np.sqrt(np.mean(y_side ** 2)))
-        stosunek_side_mid = rms_side / rms_mid
-        ocena_centrum = float(np.clip(1.0 - (stosunek_side_mid - 0.08) / 0.30, 0.0, 1.0))
-        wynik = (
-            0.50 * ocena_centrum
-            + 0.30 * ocena_pasma_mowy
-            + 0.20 * ocena_dynamiki
-            - 0.15 * kara_subbasu
-        )
-    else:
-        wynik = 0.55 * ocena_pasma_mowy + 0.45 * ocena_dynamiki - 0.20 * kara_subbasu
-
-    wynik = float(np.clip(wynik, 0.0, 1.0))
-    return wynik >= prog, wynik
-
-
-def scal_fragmenty_bez_beda(dopasowane_fragmenty):
-    """Łączy kolejne fragmenty mowy rozdzielone krótką przerwą (do 3 s) w trybie bez beda."""
-    if not dopasowane_fragmenty:
-        return []
-
-    scalone = [[dopasowane_fragmenty[0][0], dopasowane_fragmenty[0][1]]]
-    for start, stop, _ in dopasowane_fragmenty[1:]:
-        luka = start - scalone[-1][1]
-        if 0.0 <= luka <= MAX_LUKA_SCALANIA_BEZ_BEDA_SEK:
-            scalone[-1][1] = max(scalone[-1][1], stop)
-        else:
-            scalone.append([start, stop])
-
-    return [(s, e) for s, e in scalone]
-
-
-def otworz_folder(sciezka):
-    if sys.platform == "win32":
-        os.startfile(sciezka)
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", sciezka])
-    else:
-        subprocess.Popen(["xdg-open", sciezka])
-
-
-def znajdz_reapera():
-    w_path = shutil.which("reaper")
-    if w_path:
-        return w_path
-
-    if sys.platform == "win32":
-        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
-        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
-        kandydaci = [
-            os.path.join(pf, "REAPER (x64)", "reaper.exe"),
-            os.path.join(pf, "REAPER", "reaper.exe"),
-            os.path.join(pf86, "REAPER", "reaper.exe"),
-        ]
-    elif sys.platform == "darwin":
-        kandydaci = [
-            "/Applications/REAPER.app/Contents/MacOS/REAPER",
-            "/Applications/REAPER64.app/Contents/MacOS/REAPER",
-        ]
-    else:
-        kandydaci = [
-            "/usr/local/bin/reaper",
-            "/usr/bin/reaper",
-            os.path.expanduser("~/opt/REAPER/reaper"),
-        ]
-
-    for sciezka in kandydaci:
-        if os.path.isfile(sciezka):
-            return sciezka
-
-    return None
-
-
-def odmien_pliki(liczba):
-    if liczba == 1:
-        return "1 plik"
-    if 2 <= liczba % 10 <= 4 and not (12 <= liczba % 100 <= 14):
-        return f"{liczba} pliki"
-    return f"{liczba} plików"
-
-
-def formatuj_wybrane_pliki(pliki):
-    if not pliki:
-        return ""
-    if len(pliki) == 1:
-        return os.path.basename(pliki[0])
-    nazwy = ", ".join(os.path.basename(p) for p in pliki)
-    return f"({odmien_pliki(len(pliki))}) {nazwy}"
-
-
-def unikalna_sciezka_wyjsciowa(folder_wy, data_pliku, sufiks, zajete_sciezki):
-    podstawa = f"{data_pliku}{sufiks}"
-    sciezka = os.path.join(folder_wy, f"{podstawa}.mp3")
-    if os.path.abspath(sciezka) not in zajete_sciezki:
-        return sciezka
-
-    licznik = 2
-    while True:
-        kandydat = os.path.join(folder_wy, f"{podstawa}_{licznik}.mp3")
-        if os.path.abspath(kandydat) not in zajete_sciezki:
-            return kandydat
-        licznik += 1
-
-
-def _czy_wpis_audio_w_zip(info):
-    if info.is_dir():
-        return False
-    czesci = info.filename.replace("\\", "/").split("/")
-    if any(c == "__MACOSX" for c in czesci):
-        return False
-    nazwa = czesci[-1]
-    if not nazwa or nazwa.startswith("._"):
-        return False
-    return nazwa.lower().endswith(ROZSZERZENIA_AUDIO)
-
-
-def policz_pliki_audio_w_zrodle(sciezki):
-    suma = 0
-    for sciezka in sciezki:
-        if sciezka.lower().endswith(".zip"):
-            try:
-                with zipfile.ZipFile(sciezka, "r") as zf:
-                    ile = sum(1 for info in zf.infolist() if _czy_wpis_audio_w_zip(info))
-                suma += max(ile, 1)
-            except Exception:
-                suma += 1
-        else:
-            suma += 1
-    return suma
-
-
-def wypakuj_pliki_z_zip(sciezka_zip, katalog_docelowy):
-    os.makedirs(katalog_docelowy, exist_ok=True)
-    try:
-        with zipfile.ZipFile(sciezka_zip, "r") as zf:
-            wpisy = sorted(
-                (info for info in zf.infolist() if _czy_wpis_audio_w_zip(info)),
-                key=lambda info: info.filename.replace("\\", "/"),
-            )
-            if not wpisy:
-                raise ValueError(
-                    f"Archiwum '{os.path.basename(sciezka_zip)}' nie zawiera obsługiwanych plików audio."
-                )
-
-            wypakowane = []
-            uzyte_nazwy = set()
-            czas_zapasowy = os.path.getmtime(sciezka_zip)
-
-            for idx, info in enumerate(wpisy):
-                nazwa_pliku = os.path.basename(info.filename.replace("\\", "/"))
-                bezpieczna_nazwa = ZNAKI_NIEDOZWOLONE_PLIKU.sub("_", nazwa_pliku)
-                if bezpieczna_nazwa.lower() in uzyte_nazwy:
-                    bezpieczna_nazwa = f"{idx:04d}_{bezpieczna_nazwa}"
-                uzyte_nazwy.add(bezpieczna_nazwa.lower())
-
-                sciezka_cel = os.path.join(katalog_docelowy, bezpieczna_nazwa)
-                with zf.open(info, "r") as zrodlo, open(sciezka_cel, "wb") as wyjscie:
-                    shutil.copyfileobj(zrodlo, wyjscie)
-
-                try:
-                    czas_pliku = datetime(*info.date_time).timestamp()
-                except (ValueError, OSError):
-                    czas_pliku = czas_zapasowy
-                try:
-                    os.utime(sciezka_cel, (czas_pliku, czas_pliku))
-                except OSError:
-                    pass
-
-                wypakowane.append(
-                    {
-                        "sciezka": sciezka_cel,
-                        "nazwa": info.filename,
-                        "zip_zrodlo": os.path.abspath(sciezka_zip),
-                        "zip_wpis": info.filename,
-                    }
-                )
-            return wypakowane
-    except zipfile.BadZipFile as e:
-        raise ValueError(
-            f"Plik '{os.path.basename(sciezka_zip)}' nie jest poprawnym archiwum ZIP."
-        ) from e
-
-
-def przygotuj_pliki_do_analizy(sciezki_wejsciowe, katalog_tymczasowy, loguj_fn=None):
-    posortowane = sorted(sciezki_wejsciowe, key=lambda p: os.path.basename(p))
-    wynik = []
-    nr_zip = 0
-
-    for sciezka in posortowane:
-        if sciezka.lower().endswith(".zip"):
-            if loguj_fn is not None:
-                loguj_fn(f"  Rozpakowywanie archiwum: {os.path.basename(sciezka)}...")
-            podkatalog = os.path.join(katalog_tymczasowy, f"arch_{nr_zip:03d}")
-            nr_zip += 1
-            wynik.extend(wypakuj_pliki_z_zip(sciezka, podkatalog))
-        else:
-            wynik.append(
-                {
-                    "sciezka": os.path.abspath(sciezka),
-                    "nazwa": os.path.basename(sciezka),
-                    "zip_zrodlo": None,
-                    "zip_wpis": None,
-                }
-            )
-
-    return wynik
-
-
-def _rpp_guid():
-    return "{" + str(uuid.uuid4()).upper() + "}"
-
-
-def _rpp_cytuj(tekst):
-    bezpieczny = str(tekst).replace('"', "'")
-    return f'"{bezpieczny}"'
-
-
-def _rpp_typ_zrodla(sciezka):
-    ext = os.path.splitext(sciezka)[1].lower()
-    mapa = {
-        ".mp3": "MP3",
-        ".wav": "WAVE",
-        ".flac": "FLAC",
-        ".ogg": "VORBIS",
-        ".m4a": "VIDEO",
-    }
-    return mapa.get(ext, "MP3")
-
-
-def _formatuj_czas_mmss(sekundy):
-    calosc = max(0, int(round(sekundy)))
-    godz, reszta = divmod(calosc, 3600)
-    minuty, sek = divmod(reszta, 60)
-    if godz > 0:
-        return f"{godz}:{minuty:02d}:{sek:02d}"
-    return f"{minuty:02d}:{sek:02d}"
-
-
-def _wypakuj_pojedynczy_wpis_zip(sciezka_zip, nazwa_wpisu, katalog_docelowy, uzyte_nazwy):
-    if not os.path.isfile(sciezka_zip):
-        raise FileNotFoundError(f"Nie znaleziono archiwum źródłowego:\n{sciezka_zip}")
-
-    os.makedirs(katalog_docelowy, exist_ok=True)
-    nazwa_bazowa = os.path.basename(nazwa_wpisu.replace("\\", "/"))
-    bezpieczna = ZNAKI_NIEDOZWOLONE_PLIKU.sub("_", nazwa_bazowa)
-    if bezpieczna.lower() in uzyte_nazwy:
-        bezpieczna = f"{len(uzyte_nazwy):03d}_{bezpieczna}"
-    uzyte_nazwy.add(bezpieczna.lower())
-    cel = os.path.join(katalog_docelowy, bezpieczna)
-
-    with zipfile.ZipFile(sciezka_zip, "r") as zf:
-        with zf.open(nazwa_wpisu, "r") as zrodlo, open(cel, "wb") as wyjscie:
-            shutil.copyfileobj(zrodlo, wyjscie)
-
-    return os.path.abspath(cel)
-
-
-def utworz_projekt_reaper(projekt):
-    """Generuje plik projektu REAPER (.rpp) odwołujący się do oryginalnych plików źródłowych."""
-    sciezka_wyjsciowa = projekt["sciezka_wyjsciowa"]
-    wycinki = projekt.get("wycinki") or []
-    if not wycinki:
-        raise ValueError("Brak danych czasowych wycinków do wygenerowania projektu REAPER.")
-
-    sciezka_rpp = os.path.splitext(sciezka_wyjsciowa)[0] + ".rpp"
-    nazwa_projektu = os.path.splitext(os.path.basename(sciezka_wyjsciowa))[0]
-    katalog_mediow_zip = os.path.splitext(sciezka_wyjsciowa)[0] + "_zrodla"
-
-    cache_zip = {}
-    uzyte_nazwy_zip = set()
-    rozwiazane_wycinki = []
-
-    for wycinek in wycinki:
-        zip_zrodlo = wycinek.get("zip_zrodlo")
-        zip_wpis = wycinek.get("zip_wpis")
-        if zip_zrodlo and zip_wpis:
-            klucz = (os.path.abspath(zip_zrodlo), zip_wpis)
-            if klucz not in cache_zip:
-                cache_zip[klucz] = _wypakuj_pojedynczy_wpis_zip(
-                    zip_zrodlo, zip_wpis, katalog_mediow_zip, uzyte_nazwy_zip
-                )
-            sciezka_media = cache_zip[klucz]
-        else:
-            sciezka_media = wycinek.get("sciezka_zrodlowa")
-            if not sciezka_media or not os.path.isfile(sciezka_media):
-                raise FileNotFoundError(
-                    f"Nie znaleziono oryginalnego pliku źródłowego:\n{sciezka_media}"
-                )
-            sciezka_media = os.path.abspath(sciezka_media)
-
-        rozwiazane_wycinki.append((wycinek, sciezka_media))
-
-    sample_rate = wycinki[0].get("sample_rate") or 44100
-    znaczek_czasu = int(time.time())
-    track_guid = _rpp_guid()
-
-    linie = [
-        f'<REAPER_PROJECT 0.1 "7.0" {znaczek_czasu}',
-        "  RIPPLE 0",
-        "  GROUPOVERRIDE 0 0 0",
-        "  AUTOXFADE 129",
-        "  ENVATTACH 3",
-        "  MIXERUIFLAGS 11 48",
-        "  PEAKGAIN 1",
-        "  FEEDBACK 0",
-        "  PANLAW 1",
-        "  PROJOFFS 0 0 0",
-        "  MAXPROJLEN 0 600",
-        "  GRID 3199 8 1 8 1 0 0 0",
-        "  TIMEMODE 1 5 -1 30 0 0 -1",
-        "  VIDEO_CONFIG 0 0 256",
-        "  PANMODE 3",
-        "  CURSOR 0",
-        "  ZOOM 10 0 0",
-        "  VZOOMEX 6 0",
-        "  USE_REC_CFG 0",
-        "  RECMODE 1",
-        "  SMPTESYNC 0 30 100 40 1000 300 0 0 1 0 0",
-        "  LOOP 0",
-        "  LOOPGRAN 0 4",
-        '  RECORD_PATH "" ""',
-        "  <RECORD_CFG",
-        "  >",
-        "  <APPLYFX_CFG",
-        "  >",
-        f"  RENDER_FILE {_rpp_cytuj(os.path.dirname(os.path.abspath(sciezka_wyjsciowa)))}",
-        f"  RENDER_PATTERN {_rpp_cytuj(nazwa_projektu)}",
-        f"  RENDER_FMT 0 2 {sample_rate}",
-        "  RENDER_1X 0",
-        "  RENDER_RANGE 1 0 0 18 1000",
-        "  RENDER_RESAMPLE 3 0 1",
-        "  RENDER_ADDTOPROJ 0",
-        "  RENDER_STEMS 0",
-        "  RENDER_DITHER 0",
-        "  TIMELOCKMODE 0",
-        "  TEMPOENVLOCKMODE 0",
-        "  ITEMMIX 1",
-        "  DEFPITCHMODE 589824 0",
-        "  TAKELANE 1",
-        f"  SAMPLERATE {sample_rate} 0 0",
-        "  TEMPO 120 4 4",
-        "  PLAYRATE 1 0 0.25 4",
-        "  SELECTION 0 0",
-        "  SELECTION2 0 0",
-        "  MASTERAUTOMODE 0",
-        "  MASTERTRACKHEIGHT 0 0",
-        "  MASTERPEAKCOL 16576",
-        "  MASTERMUTESOLO 0",
-        "  MASTERTRACKVIEW 0 0.6667 0.5 0.5 0 0 0 0 0 0 0 0 0 0",
-        "  MASTERHWOUT 0 0 1 0 0 0 0 -1",
-        "  MASTER_NCH 2 2",
-        "  MASTER_VOLUME 1 0 -1 -1 1",
-        "  MASTER_PANMODE 3",
-        "  MASTER_FX 1",
-        "  MASTER_SEL 0",
-    ]
-
-    # Znaczniki czasowe na osi projektu REAPER
-    for idx, (wycinek, _sciezka_media) in enumerate(rozwiazane_wycinki, start=1):
-        nazwa_pliku = os.path.basename(wycinek["nazwa_zrodla"].replace("\\", "/"))
-        start_opis = _formatuj_czas_mmss(wycinek["start_sek"])
-        etykieta_markera = f"Wejście {idx} - {nazwa_pliku} ({start_opis})"
-        linie.append(
-            f"  MARKER {idx} {wycinek['pozycja_sek']:.6f} {_rpp_cytuj(etykieta_markera)} 0 0 1 B {_rpp_guid()} 0"
-        )
-
-    # Ścieżka z nieniszczącymi wycinkami z pełnych nagrań źródłowych
-    linie.extend(
-        [
-            f"  <TRACK {track_guid}",
-            f"    NAME {_rpp_cytuj(nazwa_projektu)}",
-            "    PEAKCOL 16576",
-            "    BEAT -1",
-            "    AUTOMODE 0",
-            "    VOLPAN 1 0 -1 -1 1",
-            "    MUTESOLO 0 0 0",
-            "    IPHASE 0",
-            "    PLAYOFFS 0 1",
-            "    ISBUS 0 0",
-            "    BUSCOMP 0 0 0 0 0",
-            "    SHOWINMIX 1 0.6667 0.5 1 0.5 0 0 0",
-            "    FREEMODE 0",
-            "    SEL 1",
-            "    REC 0 0 1 0 0 0 0 0",
-            "    VU 2",
-            "    TRACKHEIGHT 0 0 0 0 0 0 0",
-            "    INQ 0 0 0 0.5 100 0 0 100",
-            "    NCHAN 2",
-            "    FX 1",
-            f"    TRACKID {track_guid}",
-            "    PERF 0",
-            "    MIDIOUT -1",
-            "    MAINSEND 1 0",
-        ]
-    )
-
-    for idx, (wycinek, sciezka_media) in enumerate(rozwiazane_wycinki, start=1):
-        nazwa_pliku = os.path.basename(wycinek["nazwa_zrodla"].replace("\\", "/"))
-        start_sek = wycinek["start_sek"]
-        dlugosc_sek = wycinek["dlugosc_sek"]
-        stop_sek = start_sek + dlugosc_sek
-        fade_sek = wycinek.get("fade_sek", 0.0)
-        etykieta_itemu = (
-            f"Wejście {idx} - {nazwa_pliku} "
-            f"({_formatuj_czas_mmss(start_sek)} - {_formatuj_czas_mmss(stop_sek)})"
-        )
-        typ_zrodla = _rpp_typ_zrodla(sciezka_media)
-
-        linie.extend(
-            [
-                "    <ITEM",
-                f"      POSITION {wycinek['pozycja_sek']:.6f}",
-                "      SNAPOFFS 0",
-                f"      LENGTH {dlugosc_sek:.6f}",
-                "      LOOP 0",
-                "      ALLTAKES 0",
-                "      FSEL 0",
-                f"      FADEIN 1 {fade_sek:.6f} 0 1 0 0 0",
-                f"      FADEOUT 1 {fade_sek:.6f} 0 1 0 0 0",
-                "      MUTE 0 0",
-                "      SEL 0",
-                f"      IGUID {_rpp_guid()}",
-                f"      IID {idx}",
-                f"      NAME {_rpp_cytuj(etykieta_itemu)}",
-                "      VOLPAN 1 0 1 -1",
-                f"      SOFFS {start_sek:.6f}",
-                "      PLAYRATE 1 1 0 -1 0 0.0025",
-                "      CHANMODE 0",
-                f"      GUID {_rpp_guid()}",
-                f"      <SOURCE {typ_zrodla}",
-                f"        FILE {_rpp_cytuj(sciezka_media)}",
-                "      >",
-                "    >",
-            ]
-        )
-
-    linie.extend(["  >", ">", ""])
-
-    with open(sciezka_rpp, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(linie))
-
-    return sciezka_rpp
-
-
-class PoleZPlaceholderem(tk.Entry):
-    """Pole tekstowe z szarym placeholderem nietraktowanym jako rzeczywista wartość."""
-
-    def __init__(self, master, placeholder, on_focus_in=None, **kwargs):
-        super().__init__(master, fg="gray", **kwargs)
-        self._placeholder = placeholder
-        self._on_focus_in = on_focus_in
-        self._aktywny = True
-        self.insert(0, placeholder)
-        self.bind("<FocusIn>", self._przy_fokusie)
-        self.bind("<FocusOut>", self._przy_opuszczeniu)
-
-    def _przy_fokusie(self, _event):
-        if self._on_focus_in is not None:
-            self._on_focus_in()
-        if self._aktywny:
-            self.delete(0, tk.END)
-            self.configure(fg="black")
-            self._aktywny = False
-
-    def _przy_opuszczeniu(self, _event):
-        if not self.get().strip():
-            self.resetuj()
-
-    def pobierz_wartosc(self):
-        return "" if self._aktywny else self.get().strip()
-
-    def resetuj(self):
-        self.delete(0, tk.END)
-        self.insert(0, self._placeholder)
-        self.configure(fg="gray")
-        self._aktywny = True
-
-
-# --- Główna aplikacja GUI ---
-
-
-class AplikacjaAudio:
-    def __init__(self, root):
-        self.root = root
-        self.root.title("Ekstraktor podcastów")
-        self.root.geometry("800x430")
-        self.root.minsize(780, 410)
-        self.root.resizable(True, True)
-        self.root.protocol("WM_DELETE_WINDOW", self.zamknij_aplikacje)
-
-        self.seg = None
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QFileDialog,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QStackedWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import (
+    BodyLabel,
+    CaptionLabel,
+    CardWidget,
+    ComboBox,
+    FluentIcon,
+    FluentWidget,
+    InfoBar,
+    InfoBarPosition,
+    LineEdit,
+    MessageBox,
+    PopUpAniStackedWidget,
+    PrimaryPushButton,
+    PushButton,
+    PushSettingCard,
+    ScrollArea,
+    SegmentedWidget,
+    SettingCard,
+    SettingCardGroup,
+    StrongBodyLabel,
+    SwitchButton,
+    TableWidget,
+    Theme,
+    TitleLabel,
+    ToolButton,
+    TransparentToolButton,
+    isDarkTheme,
+    setCustomStyleSheet,
+    setTheme,
+    setThemeColor,
+)
+
+from audio_engine import (
+    DOMYSLNE_BEDY,
+    DOMYSLNY_BED,
+    DOMYSLNY_FOLDER_WEJSCIOWY,
+    DOMYSLNY_FOLDER_WYJSCIOWY,
+    DOMYSLNY_PROG,
+    DOMYSLNY_SIDE,
+    DOMYSLNY_SUFIKS_BRAK_BEDA,
+    DOMYSLNE_SCALANIE_PRZERW,
+    KATALOG_SKRYPTU,
+    PLIK_KONFIGURACJI,
+    QT_FILTR_AUDIO,
+    QT_FILTR_WEJSCIE,
+    ROZSZERZENIA_WEJSCIOWE,
+    SilnikAudio,
+    formatuj_wybrane_pliki,
+    odmien_pliki,
+    otworz_folder,
+    sciezka_zapisanego_beda,
+    utworz_projekt_reaper,
+    waliduj_pliki_wejsciowe,
+    waliduj_sufiks,
+    wczytaj_bedy,
+    wczytaj_ustawienia_ui,
+    zapisz_bedy_do_pliku,
+    zapisz_ustawienia_ui,
+    znajdz_reapera,
+)
+from ui_widgets import (
+    DropZoneWidget,
+    DymekPostepuAnalizy,
+    KartaZUpuszczaniem,
+    OknoParametrowDialog,
+    OknoZakonczeniaDialog,
+    UstawieniaZaawansowaneCard,
+    WatekPrzetwarzania,
+    WyborDatyPicker,
+    wydobadz_upuszczone_sciezki,
+)
+
+
+def _utworz_przewijana_strone(nazwa_obiektu, parent=None):
+    strona = QWidget(parent)
+    strona.setObjectName(nazwa_obiektu)
+    uklad_zew = QVBoxLayout(strona)
+    uklad_zew.setContentsMargins(0, 0, 0, 0)
+    uklad_zew.setSpacing(0)
+
+    scroll = ScrollArea(strona)
+    scroll.setWidgetResizable(True)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    scroll.enableTransparentBackground()
+
+    kontener = QWidget()
+    kontener.setStyleSheet("QWidget { background: transparent; }")
+    uklad_tresc = QVBoxLayout(kontener)
+    uklad_tresc.setContentsMargins(28, 18, 28, 14)
+    uklad_tresc.setSpacing(12)
+
+    scroll.setWidget(kontener)
+    uklad_zew.addWidget(scroll, 1)
+    return strona, uklad_zew, uklad_tresc, scroll
+
+
+class OknoGlowne(FluentWidget):
+    """Główne okno aplikacji Ekstraktor podcastów w stylu Windows 11 Fluent Design."""
+
+    def __init__(self):
+        self.dymek_postepu = None
+        super().__init__()
+        self.setWindowTitle("Ekstraktor podcastów")
+        self.resize(960, 680)
+        self.setMinimumSize(820, 620)
+        self.setAcceptDrops(True)
+
+        self._timer_ukryj_overlay = QTimer(self)
+        self._timer_ukryj_overlay.setSingleShot(True)
+        self._timer_ukryj_overlay.timeout.connect(self._ukryj_wszystkie_overlaye)
+
+        self.silnik = SilnikAudio()
+        self.watek_roboczy = None
+        self.dymek_postepu = None
         self.przetwarzanie_aktywne = False
-        self.logi_widoczne = False
-        self._interfejs_gotowy = False
-        self._blad_konfiguracji = None
+        self._przerywanie_w_toku = False
+        self._synchronizacja_ustawien = False
 
-        self.bedy = self.wczytaj_bedy()
+        self.bedy, self._blad_konfiguracji = wczytaj_bedy()
+        self.ustawienia_ui = wczytaj_ustawienia_ui()
         self.kolejka = []
-        self.ostatni_katalog_kolejki = (
+        self.standard_wybrane_pliki = []
+        self.kolejka_wybrane_pliki = []
+        self.ostatni_katalog = (
             DOMYSLNY_FOLDER_WEJSCIOWY
             if os.path.isdir(DOMYSLNY_FOLDER_WEJSCIOWY)
             else KATALOG_SKRYPTU
         )
 
-        # Zmienne trybu standardowego i wspólne
-        self.standard_tryb_zrodla = tk.StringVar(value="folder")
-        self.folder_wejsciowy = tk.StringVar(value=DOMYSLNY_FOLDER_WEJSCIOWY)
-        self.standard_wybrane_pliki = []
-        self.standard_pliki_opis_var = tk.StringVar()
-        self.folder_wyjsciowy = tk.StringVar(value=DOMYSLNY_FOLDER_WYJSCIOWY)
-        self.wybrany_bed = tk.StringVar(value=DOMYSLNY_BED)
-        self.custom_bed_sciezka = tk.StringVar()
-        self.custom_bed_sufiks = tk.StringVar(value="_CUSTOM")
-        self.brak_beda_sufiks = tk.StringVar(value=DOMYSLNY_SUFIKS_BRAK_BEDA)
-        self.prog_var = tk.DoubleVar(value=DOMYSLNY_PROG)
-        self.side_var = tk.BooleanVar(value=DOMYSLNY_SIDE)
-        self.scalaj_przerwy_var = tk.BooleanVar(value=DOMYSLNE_SCALANIE_PRZERW)
+        # Wspólny stan ustawień
+        self._folder_wyjsciowy = DOMYSLNY_FOLDER_WYJSCIOWY
+        self._prog = DOMYSLNY_PROG
+        self._uzyj_side = DOMYSLNY_SIDE
+        self._scalaj_przerwy = DOMYSLNE_SCALANIE_PRZERW
 
-        # Zmienne formularza kolejki
-        self.kolejka_wybrane_pliki = []
-        self.kolejka_pliki_opis_var = tk.StringVar()
-        self.kolejka_typ_beda_var = tk.StringVar(value="zapisany")
-        self.kolejka_wybrany_bed_var = tk.StringVar(value=DOMYSLNY_BED)
-        self.kolejka_bed_sufiks_podglad_var = tk.StringVar()
-        self.kolejka_custom_bed_var = tk.StringVar()
-        self.kolejka_brak_sufiks_var = tk.StringVar(value=DOMYSLNY_SUFIKS_BRAK_BEDA)
+        self._zastosuj_motyw(self.ustawienia_ui.get("motyw", "auto"), zapisz=False)
+        setThemeColor("#0078D4")
 
-        self.zbuduj_menu()
-        self.zbuduj_interfejs()
+        self._zbuduj_strone_analizy()
+        self._zbuduj_strone_kolejki()
+        self._zbuduj_strone_ustawien()
+        self._zbuduj_nawigacje()
+
+        self.odswiez_liste_bedow()
+        self._odswiez_licznik_folderu_standard()
+        self._wycentruj_na_ekranie()
 
         if self._blad_konfiguracji:
-            self.loguj(f"OSTRZEŻENIE: Nie udało się wczytać {PLIK_KONFIGURACJI}: {self._blad_konfiguracji}")
-            self.root.after(
-                100,
-                lambda: messagebox.showwarning(
-                    "Błąd pliku konfiguracji",
-                    f"Nie udało się odczytać pliku z własnymi bedami:\n{PLIK_KONFIGURACJI}\n\n"
-                    f"Szczegóły: {self._blad_konfiguracji}\n"
-                    "Załadowano tylko bedy domyślne.",
-                    parent=self.root,
-                ),
+            self.dopisz_log(
+                f"OSTRZEŻENIE: Nie udało się wczytać {PLIK_KONFIGURACJI}: {self._blad_konfiguracji}"
             )
-
-    def wczytaj_bedy(self):
-        bedy = {k: dict(v) for k, v in DOMYSLNE_BEDY.items()}
-        if not os.path.isfile(PLIK_KONFIGURACJI):
-            return bedy
-
-        try:
-            with open(PLIK_KONFIGURACJI, "r", encoding="utf-8") as f:
-                dane = json.load(f)
-            if not isinstance(dane, dict):
-                raise ValueError("Nieprawidłowa struktura JSON (oczekiwano słownika).")
-        except Exception as e:
-            self._blad_konfiguracji = str(e)
-            return bedy
-
-        for nazwa, info in dane.items():
-            if not isinstance(info, dict) or "plik" not in info:
-                continue
-            # Obsługa nowego klucza 'sufiks' oraz starszego 'dopisek'
-            if "sufiks" in info:
-                sufiks = info["sufiks"]
-            elif "dopisek" in info:
-                sufiks = f"_{info['dopisek']}"
-            else:
-                sufiks = ""
-            bedy[nazwa] = {
-                "plik": info["plik"],
-                "sufiks": sufiks,
-                "domyslne": False,
-            }
-        return bedy
-
-    def zapisz_bedy_uzytkownika(self):
-        if self._blad_konfiguracji and os.path.isfile(PLIK_KONFIGURACJI):
-            potwierdzenie = messagebox.askyesno(
-                "Uszkodzony plik konfiguracji",
-                f"Poprzedni plik konfiguracji ({os.path.basename(PLIK_KONFIGURACJI)}) był uszkodzony.\n"
-                "Czy chcesz go nadpisać nowymi ustawieniami?",
-                parent=self.root,
-            )
-            if not potwierdzenie:
-                return False
-            self._blad_konfiguracji = None
-
-        do_zapisu = {
-            nazwa: {"plik": info["plik"], "sufiks": info["sufiks"]}
-            for nazwa, info in self.bedy.items()
-            if not info.get("domyslne", False)
-        }
-        with open(PLIK_KONFIGURACJI, "w", encoding="utf-8") as f:
-            json.dump(do_zapisu, f, ensure_ascii=False, indent=2)
-        return True
-
-    def sciezka_zapisanego_beda(self, nazwa_beda):
-        info = self.bedy[nazwa_beda]
-        if info.get("domyslne", False):
-            return os.path.join(KATALOG_SKRYPTU, info["plik"])
-        return info["plik"]
-
-    def _sprawdz_czy_wolno_edytowac(self, akcja):
-        if not self.przetwarzanie_aktywne:
-            return True
-        messagebox.showwarning(
-            "Analiza w toku",
-            f"Poczekaj na zakończenie aktualnej analizy przed {akcja}.",
-            parent=self.root,
-        )
-        return False
-
-    def zamknij_aplikacje(self):
-        if self.przetwarzanie_aktywne:
-            potwierdzenie = messagebox.askyesno(
-                "Analiza w toku",
-                "Przetwarzanie nadal trwa. Zamknięcie programu przerwie zapis plików.\n"
-                "Czy na pewno chcesz zamknąć aplikację?",
-                parent=self.root,
-            )
-            if not potwierdzenie:
-                return
-        self.root.destroy()
-
-    def zbuduj_menu(self):
-        pasek_menu = tk.Menu(self.root)
-
-        menu_opcje = tk.Menu(pasek_menu, tearoff=0)
-        menu_opcje.add_command(label="Dodaj własnego beda...", command=self.otworz_okno_dodawania_beda)
-        menu_opcje.add_command(label="Usuń własnego beda...", command=self.otworz_okno_usuwania_beda)
-        menu_opcje.add_command(label="Resetuj do ustawień fabrycznych...", command=self.resetuj_ustawienia)
-        menu_opcje.add_separator()
-        menu_opcje.add_command(label="Zamknij", command=self.zamknij_aplikacje)
-        pasek_menu.add_cascade(label="Opcje", menu=menu_opcje)
-
-        menu_info = tk.Menu(pasek_menu, tearoff=0)
-        menu_info.add_command(label="Parametry detekcji", command=self.pokaz_info_parametry)
-        pasek_menu.add_cascade(label="Informacje", menu=menu_info)
-
-        self.root.config(menu=pasek_menu)
-
-    def zbuduj_interfejs(self):
-        pad = {"padx": 10, "pady": 5}
-
-        # Zakładki trybów pracy
-        self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="x", expand=False, padx=10, pady=(8, 4))
-
-        self.zakladka_standard = ttk.Frame(self.notebook, padding=8)
-        self.zakladka_kolejka = ttk.Frame(self.notebook, padding=8)
-
-        self.zawartosc_standard = ttk.Frame(self.zakladka_standard)
-        self.pusty_wypelniacz_standard = ttk.Frame(self.zakladka_standard, height=1)
-
-        self.zawartosc_kolejka = ttk.Frame(self.zakladka_kolejka)
-        self.pusty_wypelniacz_kolejka = ttk.Frame(self.zakladka_kolejka, height=1)
-
-        self.notebook.add(self.zakladka_standard, text="Tryb standardowy")
-        self.notebook.add(self.zakladka_kolejka, text="Tryb kolejki")
-        self.notebook.bind("<<NotebookTabChanged>>", self.przy_zmianie_zakladki)
-
-        self._zbuduj_zakladke_standard()
-        self._zbuduj_zakladke_kolejka()
-
-        # Wspólny folder wyjściowy
-        ramka_wyjscie = ttk.LabelFrame(self.root, text="Folder wyjściowy", padding=8)
-        ramka_wyjscie.pack(fill="x", **pad)
-        ramka_wyjscie.columnconfigure(1, weight=1)
-
-        ttk.Label(ramka_wyjscie, text="Zapisz wyniki w:").grid(row=0, column=0, sticky="w")
-        ttk.Entry(ramka_wyjscie, textvariable=self.folder_wyjsciowy).grid(
-            row=0, column=1, sticky="ew", padx=6
-        )
-        ttk.Button(
-            ramka_wyjscie, text="Wybierz...", command=self.wybierz_folder_wyjsciowy
-        ).grid(row=0, column=2)
-
-        # Wspólna sekcja parametrów
-        ramka_parametry = ttk.LabelFrame(self.root, text="Parametry detekcji", padding=8)
-        ramka_parametry.pack(fill="x", **pad)
-
-        ttk.Label(ramka_parametry, text="Próg podobieństwa:").grid(row=0, column=0, sticky="w")
-        ttk.Spinbox(
-            ramka_parametry,
-            from_=0.05,
-            to=0.95,
-            increment=0.05,
-            textvariable=self.prog_var,
-            width=8,
-            format="%.2f",
-        ).grid(row=0, column=1, padx=(5, 25), sticky="w")
-
-        ttk.Checkbutton(
-            ramka_parametry,
-            text="Użyj kanału Side (L - R, wycina głos mono ze środka)",
-            variable=self.side_var,
-        ).grid(row=0, column=2, sticky="w")
-
-        ttk.Checkbutton(
-            ramka_parametry,
-            text="Scalaj krótkie przerwy na tym samym bedzie (płynniejsze wejścia bez sztucznych cięć)",
-            variable=self.scalaj_przerwy_var,
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(5, 0))
-
-        # Przycisk startu, pasek postępu i przycisk rozwijania logów
-        ramka_akcje = ttk.Frame(self.root)
-        ramka_akcje.pack(fill="x", **pad)
-
-        self.przycisk_start = ttk.Button(
-            ramka_akcje, text="Rozpocznij analizę", command=self.uruchom_akcje_glowna, width=20
-        )
-        self.przycisk_start.pack(side="left")
-
-        self.pasek_postepu = ttk.Progressbar(ramka_akcje, mode="determinate")
-        self.pasek_postepu.pack(side="left", fill="x", expand=True, padx=15)
-
-        self.przycisk_logi = ttk.Button(
-            ramka_akcje, text="Pokaż logi ▼", command=self.przelacz_logi, width=14
-        )
-        self.przycisk_logi.pack(side="right")
-
-        # Okno logów (domyślnie zwinięte)
-        self.ramka_logi = ttk.LabelFrame(self.root, text="Logi", padding=5)
-        self.pole_logow = scrolledtext.ScrolledText(self.ramka_logi, state="disabled", height=10)
-        self.pole_logow.pack(fill="both", expand=True)
-
-        self.odswiez_liste_bedow()
-        self._interfejs_gotowy = True
-        self.przy_zmianie_zakladki()
-
-    def _zbuduj_zakladke_standard(self):
-        ramka_zrodlo = ttk.LabelFrame(self.zawartosc_standard, text="Nagrania wejściowe", padding=10)
-        ramka_zrodlo.pack(fill="x", pady=(0, 8))
-        ramka_zrodlo.columnconfigure(1, weight=1)
-
-        ttk.Radiobutton(
-            ramka_zrodlo,
-            text="Folder z nagraniami:",
-            variable=self.standard_tryb_zrodla,
-            value="folder",
-        ).grid(row=0, column=0, sticky="w", pady=2)
-
-        entry_folder_we = ttk.Entry(ramka_zrodlo, textvariable=self.folder_wejsciowy)
-        entry_folder_we.grid(row=0, column=1, sticky="ew", padx=6, pady=2)
-        entry_folder_we.bind("<FocusIn>", lambda _e: self.standard_tryb_zrodla.set("folder"))
-
-        self.przycisk_std_folder = ttk.Button(
-            ramka_zrodlo, text="Wybierz...", command=self.wybierz_folder_wejsciowy, width=15
-        )
-        self.przycisk_std_folder.grid(row=0, column=2, pady=2)
-
-        ttk.Radiobutton(
-            ramka_zrodlo,
-            text="Wybrane pliki:",
-            variable=self.standard_tryb_zrodla,
-            value="pliki",
-        ).grid(row=1, column=0, sticky="w", pady=(6, 2))
-
-        entry_std_pliki = ttk.Entry(
-            ramka_zrodlo, textvariable=self.standard_pliki_opis_var, state="readonly"
-        )
-        entry_std_pliki.grid(row=1, column=1, sticky="ew", padx=6, pady=(6, 2))
-        entry_std_pliki.bind("<Button-1>", lambda _e: self.standard_tryb_zrodla.set("pliki"))
-
-        self.przycisk_std_pliki = ttk.Button(
-            ramka_zrodlo,
-            text="Wybierz pliki...",
-            command=self.wybierz_pliki_standard,
-            width=15,
-        )
-        self.przycisk_std_pliki.grid(row=1, column=2, pady=(6, 2))
-
-        ramka_bedy = ttk.LabelFrame(self.zawartosc_standard, text="Wybór beda", padding=10)
-        ramka_bedy.pack(fill="x")
-
-        self.ramka_lista_bedow = ttk.Frame(ramka_bedy)
-        self.ramka_lista_bedow.pack(fill="x")
-
-        ramka_custom = ttk.Frame(ramka_bedy)
-        ramka_custom.pack(fill="x", pady=(10, 0))
-        ramka_custom.columnconfigure(1, weight=1)
-
-        ttk.Radiobutton(
-            ramka_custom,
-            text="Jednorazowy customowy bed:",
-            variable=self.wybrany_bed,
-            value="Custom",
-        ).grid(row=0, column=0, sticky="w")
-
-        ttk.Entry(ramka_custom, textvariable=self.custom_bed_sciezka).grid(
-            row=0, column=1, sticky="ew", padx=6
-        )
-        ttk.Button(
-            ramka_custom, text="Wybierz plik...", command=self.wybierz_customowy_bed
-        ).grid(row=0, column=2)
-
-        ttk.Label(ramka_custom, text="Sufiks:").grid(row=0, column=3, sticky="w", padx=(10, 4))
-        entry_custom_sufiks = ttk.Entry(ramka_custom, textvariable=self.custom_bed_sufiks, width=12)
-        entry_custom_sufiks.grid(row=0, column=4, sticky="w")
-        entry_custom_sufiks.bind("<FocusIn>", lambda _e: self.wybrany_bed.set("Custom"))
-
-        ramka_brak_beda = ttk.Frame(ramka_bedy)
-        ramka_brak_beda.pack(fill="x", pady=(6, 0))
-        ramka_brak_beda.columnconfigure(1, weight=1)
-
-        ttk.Radiobutton(
-            ramka_brak_beda,
-            text="Brak beda (wykrywanie samej mowy mówionej)",
-            variable=self.wybrany_bed,
-            value="Brak",
-        ).grid(row=0, column=0, sticky="w")
-
-        ttk.Label(ramka_brak_beda, text="Sufiks:").grid(row=0, column=2, sticky="w", padx=(10, 4))
-        entry_brak_sufiks = ttk.Entry(ramka_brak_beda, textvariable=self.brak_beda_sufiks, width=12)
-        entry_brak_sufiks.grid(row=0, column=3, sticky="w")
-        entry_brak_sufiks.bind("<FocusIn>", lambda _e: self.wybrany_bed.set("Brak"))
-
-    def _zbuduj_zakladke_kolejka(self):
-        ramka_formularz = ttk.LabelFrame(
-            self.zawartosc_kolejka,
-            text="Dodaj nagranie do kolejki (wybrane pliki -> 1 nagranie wyjściowe)",
-            padding=8,
-        )
-        ramka_formularz.pack(fill="x", pady=(0, 8))
-        ramka_formularz.columnconfigure(1, weight=1)
-
-        ttk.Label(ramka_formularz, text="Pliki audio:").grid(row=0, column=0, sticky="w", pady=2)
-        ttk.Entry(
-            ramka_formularz, textvariable=self.kolejka_pliki_opis_var, state="readonly"
-        ).grid(row=0, column=1, sticky="ew", padx=5, pady=2)
-
-        self.przycisk_kol_pliki = ttk.Button(
-            ramka_formularz, text="Wybierz pliki...", command=self.wybierz_pliki_kolejki, width=15
-        )
-        self.przycisk_kol_pliki.grid(row=0, column=2, pady=2)
-
-        self.przycisk_kol_wyczysc_pliki = ttk.Button(
-            ramka_formularz, text="Wyczyść", command=self.wyczysc_pliki_kolejki, width=10
-        )
-        self.przycisk_kol_wyczysc_pliki.grid(row=0, column=3, padx=(6, 0), pady=2)
-
-        ramka_bed_zapisany = ttk.Frame(ramka_formularz)
-        ramka_bed_zapisany.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(6, 2))
-
-        ttk.Radiobutton(
-            ramka_bed_zapisany,
-            text="Zapisany bed:",
-            variable=self.kolejka_typ_beda_var,
-            value="zapisany",
-        ).pack(side="left")
-
-        self.kolejka_bed_combo = ttk.Combobox(
-            ramka_bed_zapisany,
-            textvariable=self.kolejka_wybrany_bed_var,
-            state="readonly",
-            width=30,
-        )
-        self.kolejka_bed_combo.pack(side="left", padx=(8, 10))
-        self.kolejka_bed_combo.bind("<<ComboboxSelected>>", self._przy_wyborze_beda_kolejki)
-
-        ttk.Label(
-            ramka_bed_zapisany,
-            textvariable=self.kolejka_bed_sufiks_podglad_var,
-            foreground="#555555",
-        ).pack(side="left")
-
-        ramka_bed_custom = ttk.Frame(ramka_formularz)
-        ramka_bed_custom.grid(row=2, column=0, columnspan=4, sticky="ew", pady=2)
-        ramka_bed_custom.columnconfigure(1, weight=1)
-
-        ttk.Radiobutton(
-            ramka_bed_custom,
-            text="Customowy bed:",
-            variable=self.kolejka_typ_beda_var,
-            value="custom",
-        ).grid(row=0, column=0, sticky="w")
-
-        entry_kol_custom_bed = ttk.Entry(ramka_bed_custom, textvariable=self.kolejka_custom_bed_var)
-        entry_kol_custom_bed.grid(row=0, column=1, sticky="ew", padx=(6, 5))
-        entry_kol_custom_bed.bind("<FocusIn>", lambda _e: self.kolejka_typ_beda_var.set("custom"))
-
-        self.przycisk_kol_custom_bed = ttk.Button(
-            ramka_bed_custom, text="Wybierz plik...", command=self.wybierz_custom_bed_kolejki
-        )
-        self.przycisk_kol_custom_bed.grid(row=0, column=2, padx=(0, 10))
-
-        ttk.Label(ramka_bed_custom, text="Sufiks:").grid(row=0, column=3, sticky="w", padx=(0, 4))
-
-        self.pole_kol_custom_sufiks = PoleZPlaceholderem(
-            ramka_bed_custom,
-            placeholder="_CUSTOM",
-            on_focus_in=lambda: self.kolejka_typ_beda_var.set("custom"),
-            width=14,
-        )
-        self.pole_kol_custom_sufiks.grid(row=0, column=4, sticky="w")
-
-        ramka_bed_brak = ttk.Frame(ramka_formularz)
-        ramka_bed_brak.grid(row=3, column=0, columnspan=4, sticky="ew", pady=2)
-        ramka_bed_brak.columnconfigure(1, weight=1)
-
-        ttk.Radiobutton(
-            ramka_bed_brak,
-            text="Brak beda (wykrywanie samej mowy mówionej)",
-            variable=self.kolejka_typ_beda_var,
-            value="brak",
-        ).grid(row=0, column=0, sticky="w")
-
-        ttk.Label(ramka_bed_brak, text="Sufiks:").grid(row=0, column=2, sticky="w", padx=(10, 4))
-        entry_kol_brak_sufiks = ttk.Entry(
-            ramka_bed_brak, textvariable=self.kolejka_brak_sufiks_var, width=14
-        )
-        entry_kol_brak_sufiks.grid(row=0, column=3, sticky="w")
-        entry_kol_brak_sufiks.bind("<FocusIn>", lambda _e: self.kolejka_typ_beda_var.set("brak"))
-
-        ramka_dodaj = ttk.Frame(ramka_formularz)
-        ramka_dodaj.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(8, 0))
-
-        ttk.Label(
-            ramka_dodaj,
-            text="Pliki w każdej pozycji zostaną połączone względem kolejności nazw.",
-            foreground="#555555",
-        ).pack(side="left")
-
-        self.przycisk_dodaj_do_kolejki = ttk.Button(
-            ramka_dodaj, text="+ Dodaj do kolejki", command=self.dodaj_do_kolejki, width=20
-        )
-        self.przycisk_dodaj_do_kolejki.pack(side="right")
-
-        ramka_lista = ttk.LabelFrame(self.zawartosc_kolejka, text="Kolejka do przetworzenia", padding=8)
-        ramka_lista.pack(fill="both", expand=True)
-
-        ramka_tabela = ttk.Frame(ramka_lista)
-        ramka_tabela.pack(fill="both", expand=True)
-
-        kolumny = ("lp", "pliki", "bed", "sufiks", "status")
-        self.tabela_kolejki = ttk.Treeview(
-            ramka_tabela, columns=kolumny, show="headings", height=5, selectmode="browse"
-        )
-        self.tabela_kolejki.heading("lp", text="#")
-        self.tabela_kolejki.heading("pliki", text="Pliki audio")
-        self.tabela_kolejki.heading("bed", text="Bed")
-        self.tabela_kolejki.heading("sufiks", text="Sufiks")
-        self.tabela_kolejki.heading("status", text="Status")
-
-        self.tabela_kolejki.column("lp", width=34, minwidth=30, anchor="center", stretch=False)
-        self.tabela_kolejki.column("pliki", width=310, minwidth=180, anchor="w", stretch=True)
-        self.tabela_kolejki.column("bed", width=165, minwidth=110, anchor="w", stretch=False)
-        self.tabela_kolejki.column("sufiks", width=90, minwidth=65, anchor="center", stretch=False)
-        self.tabela_kolejki.column("status", width=120, minwidth=90, anchor="center", stretch=False)
-
-        pasek_przewijania = ttk.Scrollbar(
-            ramka_tabela, orient="vertical", command=self.tabela_kolejki.yview
-        )
-        self.tabela_kolejki.configure(yscrollcommand=pasek_przewijania.set)
-
-        self.tabela_kolejki.pack(side="left", fill="both", expand=True)
-        pasek_przewijania.pack(side="right", fill="y")
-
-        ramka_zarzadzanie = ttk.Frame(ramka_lista)
-        ramka_zarzadzanie.pack(fill="x", pady=(6, 0))
-
-        self.przycisk_kol_usun = ttk.Button(
-            ramka_zarzadzanie, text="Usuń zaznaczone", command=self.usun_z_kolejki
-        )
-        self.przycisk_kol_usun.pack(side="left", padx=(0, 5))
-
-        self.przycisk_kol_gora = ttk.Button(
-            ramka_zarzadzanie, text="▲ Wyżej", command=lambda: self.przesun_w_kolejce(-1), width=9
-        )
-        self.przycisk_kol_gora.pack(side="left", padx=(0, 5))
-
-        self.przycisk_kol_dol = ttk.Button(
-            ramka_zarzadzanie, text="▼ Niżej", command=lambda: self.przesun_w_kolejce(1), width=9
-        )
-        self.przycisk_kol_dol.pack(side="left", padx=(0, 5))
-
-        self.przycisk_kol_wyczysc = ttk.Button(
-            ramka_zarzadzanie, text="Wyczyść kolejkę", command=self.wyczysc_kolejke
-        )
-        self.przycisk_kol_wyczysc.pack(side="right")
-
-    def _przy_wyborze_beda_kolejki(self, _event=None):
-        self.kolejka_typ_beda_var.set("zapisany")
-        self._aktualizuj_podglad_sufiksu_kolejki()
-
-    def _aktualizuj_podglad_sufiksu_kolejki(self):
-        nazwa = self.kolejka_wybrany_bed_var.get()
-        if nazwa not in self.bedy:
-            self.kolejka_bed_sufiks_podglad_var.set("")
+            QTimer.singleShot(250, self._pokaz_ostrzezenie_konfiguracji)
+
+    def _wycentruj_na_ekranie(self):
+        ekran = QApplication.primaryScreen()
+        if not ekran:
             return
+        geometria = ekran.availableGeometry()
+        x = geometria.x() + (geometria.width() - self.width()) // 2
+        y = geometria.y() + (geometria.height() - self.height()) // 2
+        self.move(max(geometria.x(), x), max(geometria.y(), y))
 
-        info = self.bedy[nazwa]
-        nazwa_pliku = os.path.basename(info["plik"])
-        sufiks_opis = info["sufiks"] if info["sufiks"] else "(brak)"
-        self.kolejka_bed_sufiks_podglad_var.set(f"Plik: {nazwa_pliku}  |  Sufiks: {sufiks_opis}")
+    def _pokaz_ostrzezenie_konfiguracji(self):
+        okno = MessageBox(
+            "Błąd pliku konfiguracji",
+            f"Nie udało się odczytać pliku z własnymi bedami:\n{PLIK_KONFIGURACJI}\n\n"
+            f"Szczegóły: {self._blad_konfiguracji}\n"
+            "Załadowano tylko bedy domyślne.",
+            self,
+        )
+        okno.yesButton.setText("OK")
+        okno.cancelButton.hide()
+        okno.exec()
 
-    def wycentruj_okno(self, okno, szerokosc, wysokosc):
-        self.root.update_idletasks()
-        okno.update_idletasks()
+    # --- Powiadomienia (InfoBar) i pomocnicze dialogi ---
 
-        root_x = self.root.winfo_rootx()
-        root_y = self.root.winfo_rooty()
-        root_w = self.root.winfo_width()
-        root_h = self.root.winfo_height()
-
-        if root_w <= 1 or root_h <= 1:
-            root_w = self.root.winfo_reqwidth()
-            root_h = self.root.winfo_reqheight()
-
-        x = root_x + (root_w - szerokosc) // 2
-        y = root_y + (root_h - wysokosc) // 2
-        okno.geometry(f"{szerokosc}x{wysokosc}+{x}+{y}")
-
-    def dopasuj_rozmiar_okna(self):
-        if not self._interfejs_gotowy:
-            return
-
-        self.root.update_idletasks()
-        aktywna = self.notebook.index(self.notebook.select())
-        req_w = max(780, self.root.winfo_reqwidth())
-        req_h = self.root.winfo_reqheight()
-
-        aktualna_szer = self.root.winfo_width()
-        szerokosc = aktualna_szer if aktualna_szer >= 780 else max(800, req_w)
-
-        if aktywna == 0:
-            docelowa_wys = req_h
-            min_h = max(380, req_h)
-        else:
-            docelowa_wys = max(req_h, 600 if not self.logi_widoczne else 800)
-            min_h = max(560, req_h if not self.logi_widoczne else req_h - 80)
-
-        self.root.minsize(780, min_h)
-        self.root.geometry(f"{szerokosc}x{docelowa_wys}")
-
-    def przy_zmianie_zakladki(self, _event=None):
-        aktywna = self.notebook.index(self.notebook.select())
-        if aktywna == 0:
-            self.zawartosc_kolejka.pack_forget()
-            self.pusty_wypelniacz_kolejka.pack(fill="x")
-            self.pusty_wypelniacz_standard.pack_forget()
-            self.zawartosc_standard.pack(fill="x")
-            self.notebook.pack_configure(fill="x", expand=False)
-            self.przycisk_start.configure(text="Rozpocznij analizę")
-        else:
-            self.zawartosc_standard.pack_forget()
-            self.pusty_wypelniacz_standard.pack(fill="x")
-            self.pusty_wypelniacz_kolejka.pack_forget()
-            self.zawartosc_kolejka.pack(fill="both", expand=True)
-            self.notebook.pack_configure(fill="both", expand=True)
-            self.przycisk_start.configure(text="Przetwórz kolejkę")
-
-        self.dopasuj_rozmiar_okna()
-
-    def odswiez_liste_bedow(self):
-        for widget in self.ramka_lista_bedow.winfo_children():
-            widget.destroy()
-
-        for idx, (nazwa_beda, info) in enumerate(self.bedy.items()):
-            nazwa_pliku = os.path.basename(info["plik"])
-            ttk.Radiobutton(
-                self.ramka_lista_bedow,
-                text=f"{nazwa_beda} ({nazwa_pliku})",
-                variable=self.wybrany_bed,
-                value=nazwa_beda,
-            ).grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 25), pady=2)
-
-        nazwy_bedow = list(self.bedy.keys())
-        self.kolejka_bed_combo["values"] = nazwy_bedow
-        if self.kolejka_wybrany_bed_var.get() not in self.bedy and nazwy_bedow:
-            domyslny = DOMYSLNY_BED if DOMYSLNY_BED in self.bedy else nazwy_bedow[0]
-            self.kolejka_wybrany_bed_var.set(domyslny)
-        self._aktualizuj_podglad_sufiksu_kolejki()
-        self.dopasuj_rozmiar_okna()
-
-    def przelacz_logi(self):
-        if self.logi_widoczne:
-            self.ramka_logi.pack_forget()
-            self.przycisk_logi.configure(text="Pokaż logi ▼")
-            self.logi_widoczne = False
-        else:
-            self.ramka_logi.pack(fill="both", expand=True, padx=10, pady=(0, 10))
-            self.przycisk_logi.configure(text="Ukryj logi ▲")
-            self.logi_widoczne = True
-
-        self.dopasuj_rozmiar_okna()
-
-    # --- Okna dialogowe z menu ---
-
-    def otworz_okno_dodawania_beda(self):
-        if not self._sprawdz_czy_wolno_edytowac("dodaniem własnego beda"):
-            return
-
-        okno = tk.Toplevel(self.root)
-        okno.withdraw()
-        okno.title("Dodaj własnego beda")
-        okno.resizable(False, False)
-        okno.transient(self.root)
-
-        nazwa_var = tk.StringVar()
-        sciezka_var = tk.StringVar()
-
-        ramka = ttk.Frame(okno, padding=15)
-        ramka.pack(fill="both", expand=True)
-
-        ttk.Label(ramka, text="Nazwa beda:").grid(row=0, column=0, sticky="w", pady=5)
-        ttk.Entry(ramka, textvariable=nazwa_var, width=42).grid(
-            row=0, column=1, columnspan=2, sticky="ew", padx=(10, 0), pady=5
+    def _pokaz_info(self, tytul, tresc):
+        InfoBar.info(
+            title=tytul,
+            content=tresc,
+            orient=Qt.Orientation.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.TOP,
+            duration=3200,
+            parent=self,
         )
 
-        ttk.Label(ramka, text="Sufiks nazwy pliku:").grid(row=1, column=0, sticky="w", pady=5)
-        pole_sufiks = PoleZPlaceholderem(ramka, placeholder="_POR", width=22)
-        pole_sufiks.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=5)
-
-        ttk.Label(ramka, text="Plik beda:").grid(row=2, column=0, sticky="w", pady=5)
-        ttk.Entry(ramka, textvariable=sciezka_var, width=32).grid(
-            row=2, column=1, sticky="ew", padx=(10, 5), pady=5
+    def _pokaz_sukces(self, tytul, tresc):
+        InfoBar.success(
+            title=tytul,
+            content=tresc,
+            orient=Qt.Orientation.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.TOP,
+            duration=3200,
+            parent=self,
         )
 
-        def wybierz_plik():
-            plik = filedialog.askopenfilename(
-                parent=okno,
-                title="Wybierz plik z bedem",
-                filetypes=FILTRY_PLIKOW_AUDIO,
-            )
-            if plik:
-                sciezka_var.set(plik)
-
-        ttk.Button(ramka, text="Wybierz...", command=wybierz_plik).grid(row=2, column=2, pady=5)
-
-        def zapisz():
-            nazwa = nazwa_var.get().strip()
-            sciezka = sciezka_var.get().strip()
-            sufiks = pole_sufiks.pobierz_wartosc()
-
-            if not nazwa:
-                messagebox.showwarning("Brak nazwy", "Podaj nazwę dla nowego beda.", parent=okno)
-                return
-            if nazwa in ("Custom", "Brak", "Brak beda") or nazwa in DOMYSLNE_BEDY:
-                messagebox.showwarning(
-                    "Niedozwolona nazwa", "Ta nazwa jest zarezerwowana. Wybierz inną.", parent=okno
-                )
-                return
-            if not sciezka or not os.path.isfile(sciezka):
-                messagebox.showwarning("Brak pliku", "Wybierz poprawny plik audio z bedem.", parent=okno)
-                return
-
-            poprawny_sufiks, blad_sufiksu = waliduj_sufiks(sufiks)
-            if not poprawny_sufiks:
-                messagebox.showwarning("Niepoprawny sufiks", blad_sufiksu, parent=okno)
-                return
-
-            if not sufiks:
-                potwierdzenie = messagebox.askyesno(
-                    "Brak sufiksu",
-                    "Nie podano sufiksu nazwy pliku.\nCzy na pewno chcesz stworzyć customowy bed bez sufiksu?",
-                    parent=okno,
-                )
-                if not potwierdzenie:
-                    return
-
-            self.bedy[nazwa] = {"plik": sciezka, "sufiks": sufiks, "domyslne": False}
-            if not self.zapisz_bedy_uzytkownika():
-                del self.bedy[nazwa]
-                return
-
-            self.odswiez_liste_bedow()
-            self.wybrany_bed.set(nazwa)
-            self.kolejka_wybrany_bed_var.set(nazwa)
-            self._aktualizuj_podglad_sufiksu_kolejki()
-            okno.destroy()
-
-        ramka_przyciski = ttk.Frame(ramka)
-        ramka_przyciski.grid(row=3, column=0, columnspan=3, pady=(15, 0))
-        ttk.Button(ramka_przyciski, text="Zapisz beda", command=zapisz, width=15).pack(side="left", padx=5)
-        ttk.Button(ramka_przyciski, text="Anuluj", command=okno.destroy, width=12).pack(side="left", padx=5)
-
-        self.wycentruj_okno(okno, 520, 215)
-        okno.deiconify()
-        okno.grab_set()
-
-    def otworz_okno_usuwania_beda(self):
-        if not self._sprawdz_czy_wolno_edytowac("usunięciem własnego beda"):
-            return
-
-        wlasne = [nazwa for nazwa, info in self.bedy.items() if not info.get("domyslne", False)]
-        if not wlasne:
-            messagebox.showinfo(
-                "Brak własnych bedów",
-                "Nie masz zapisanych żadnych własnych bedów do usunięcia.",
-                parent=self.root,
-            )
-            return
-
-        okno = tk.Toplevel(self.root)
-        okno.withdraw()
-        okno.title("Usuń własnego beda")
-        okno.resizable(False, False)
-        okno.transient(self.root)
-
-        wybor_var = tk.StringVar(value=wlasne[0])
-        ramka = ttk.Frame(okno, padding=15)
-        ramka.pack(fill="both", expand=True)
-
-        ttk.Label(ramka, text="Wybierz beda do usunięcia:").pack(anchor="w")
-        ttk.Combobox(ramka, textvariable=wybor_var, values=wlasne, state="readonly", width=38).pack(
-            pady=10, fill="x"
+    def _pokaz_ostrzezenie(self, tytul, tresc):
+        InfoBar.warning(
+            title=tytul,
+            content=tresc,
+            orient=Qt.Orientation.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.TOP,
+            duration=4500,
+            parent=self,
         )
 
-        def usun():
-            cel = wybor_var.get()
-            if cel in self.bedy:
-                kopia = self.bedy.pop(cel)
-                if not self.zapisz_bedy_uzytkownika():
-                    self.bedy[cel] = kopia
-                    return
-                if self.wybrany_bed.get() == cel:
-                    self.wybrany_bed.set(DOMYSLNY_BED)
-                self.odswiez_liste_bedow()
-            okno.destroy()
-
-        ramka_przyciski = ttk.Frame(ramka)
-        ramka_przyciski.pack(pady=(5, 0))
-        ttk.Button(ramka_przyciski, text="Usuń", command=usun, width=12).pack(side="left", padx=5)
-        ttk.Button(ramka_przyciski, text="Anuluj", command=okno.destroy, width=12).pack(side="left", padx=5)
-
-        self.wycentruj_okno(okno, 360, 140)
-        okno.deiconify()
-        okno.grab_set()
-
-    def resetuj_ustawienia(self):
-        if not self._sprawdz_czy_wolno_edytowac("zresetowaniem ustawień"):
-            return
-
-        potwierdzenie = messagebox.askyesno(
-            "Reset do ustawień fabrycznych",
-            "Czy na pewno chcesz zresetować program do ustawień fabrycznych?\n\n"
-            "Spowoduje to usunięcie wszystkich zapisanych własnych bedów, wyczyszczenie kolejki "
-            "oraz przywrócenie domyślnych ścieżek i parametrów detekcji.",
-            parent=self.root,
-        )
-        if not potwierdzenie:
-            return
-
-        if os.path.isfile(PLIK_KONFIGURACJI):
-            try:
-                os.remove(PLIK_KONFIGURACJI)
-            except Exception as e:
-                messagebox.showerror(
-                    "Błąd", f"Nie udało się usunąć pliku konfiguracji:\n{e}", parent=self.root
-                )
-                return
-
-        self._blad_konfiguracji = None
-        self.bedy = {k: dict(v) for k, v in DOMYSLNE_BEDY.items()}
-        self.standard_tryb_zrodla.set("folder")
-        self.folder_wejsciowy.set(DOMYSLNY_FOLDER_WEJSCIOWY)
-        self.standard_wybrane_pliki.clear()
-        self.standard_pliki_opis_var.set("")
-        self.folder_wyjsciowy.set(DOMYSLNY_FOLDER_WYJSCIOWY)
-        self.wybrany_bed.set(DOMYSLNY_BED)
-        self.custom_bed_sciezka.set("")
-        self.custom_bed_sufiks.set("_CUSTOM")
-        self.brak_beda_sufiks.set(DOMYSLNY_SUFIKS_BRAK_BEDA)
-        self.prog_var.set(DOMYSLNY_PROG)
-        self.side_var.set(DOMYSLNY_SIDE)
-        self.scalaj_przerwy_var.set(DOMYSLNE_SCALANIE_PRZERW)
-
-        self.kolejka.clear()
-        self.kolejka_wybrane_pliki.clear()
-        self.kolejka_pliki_opis_var.set("")
-        self.kolejka_typ_beda_var.set("zapisany")
-        self.kolejka_wybrany_bed_var.set(DOMYSLNY_BED)
-        self.kolejka_custom_bed_var.set("")
-        self.pole_kol_custom_sufiks.resetuj()
-        self.kolejka_brak_sufiks_var.set(DOMYSLNY_SUFIKS_BRAK_BEDA)
-        self.odswiez_tabele_kolejki()
-
-        self.odswiez_liste_bedow()
-        messagebox.showinfo("Zresetowano", "Przywrócono ustawienia fabryczne programu.", parent=self.root)
-
-    def pokaz_info_parametry(self):
-        okno = tk.Toplevel(self.root)
-        okno.withdraw()
-        okno.title("Informacje o parametrach detekcji")
-        okno.resizable(False, False)
-        okno.transient(self.root)
-
-        opis = (
-            "1. Próg podobieństwa (domyślnie 0.35)\n"
-            "Określa, jak bardzo muzyka w tle wykrytego fragmentu mowy musi przypominać "
-            "wybrany bed, aby nagranie zostało zapisane. Program wykorzystuje widmo "
-            "Log-CQT (5 oktaw z rozróżnieniem barwy i wysokości dźwięków) połączone ze "
-            "zmianami czasowymi (Delta) oraz kołową korelacją FFT (obsługuje też zapętlenia "
-            "beda i długie wejścia).\n"
-            "• Wyższa wartość (np. 0.45 - 0.60): bardziej restrykcyjny filtr. Lepiej odrzuca "
-            "inne utwory i jingle, ale może pominąć wejścia z bardzo cichym bedem.\n"
-            "• Niższa wartość (np. 0.25 - 0.30): wyłapuje więcej wejść na bardzo cichym bedzie "
-            "lub w trybie mono, ale zwiększa ryzyko przepuszczenia innych nagrań.\n"
-            "Wskazówka: rozwiń okno logów podczas testu, aby zobaczyć dokładne wartości "
-            "podobieństwa dla swoich wejść oraz dla innych utworów.\n\n"
-            "2. Użyj kanału Side (L - R)\n"
-            "Odejmuje kanał prawy od lewego przed analizą podkładu. Ponieważ głos prowadzącego "
-            "zazwyczaj znajduje się w centrum panoramy (mono), ta operacja niemal całkowicie "
-            "wycisza mowę i zostawia sam stereofoniczny bed. Ułatwia to jego rozpoznanie.\n"
-            "• Zostaw włączone dla standardowych nagrań stereo.\n"
-            "• Wyłącz, jeśli Twoje nagrania lub plik z bedem są zapisane w mono (wtedy kanał "
-            "Side jest pusty i detekcja nie zadziała).\n\n"
-            "3. Scalaj krótkie przerwy na tym samym bedzie\n"
-            "Jeśli prowadzący zrobi krótki oddech lub pauzę (do 4 s), a podkład gra dalej "
-            "w tej samej synchronizacji, program łączy takie fragmenty w jedno ciągłe wejście "
-            "zamiast ciąć je na drobne kawałki ze sztuczną ciszą w środku. Dodatkowo delikatnie "
-            "wygładza krawędzie (150 ms marginesu + 25 ms fade), aby uniknąć trzasków i uciętych liter.\n\n"
-            "4. Brak beda (wykrywanie samej mowy mówionej)\n"
-            "Gdy nie wskazujesz konkretnego pliku beda, program wykrywa segmenty mowy i ocenia "
-            "ich charakter (dominacja głosu w centrum panoramy stereo, pasmo mowy 150-3500 Hz, "
-            "dynamika sylabiczna i niski poziom subbasu), aby wyłapać wypowiedzi prowadzącego "
-            "(również na nieznanym bedzie w tle) i odfiltrować utwory muzyczne. Próg podobieństwa "
-            "reguluje czułość tej oceny."
+    def _pokaz_blad_toast(self, tytul, tresc):
+        InfoBar.error(
+            title=tytul,
+            content=tresc,
+            orient=Qt.Orientation.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.TOP,
+            duration=4500,
+            parent=self,
         )
 
-        ramka = ttk.Frame(okno, padding=15)
-        ramka.pack(fill="both", expand=True)
+    def _pokaz_blad_okno(self, tytul, tresc, rodzic=None):
+        okno = MessageBox(tytul, tresc, rodzic or self)
+        okno.yesButton.setText("OK")
+        okno.cancelButton.hide()
+        okno.exec()
 
-        pole = scrolledtext.ScrolledText(ramka, wrap=tk.WORD, height=15)
-        pole.insert("1.0", opis)
-        pole.configure(state="disabled")
-        pole.pack(fill="both", expand=True)
-
-        ttk.Button(ramka, text="Zamknij", command=okno.destroy, width=12).pack(pady=(10, 0))
-
-        self.wycentruj_okno(okno, 560, 360)
-        okno.deiconify()
-
-    # --- Wybór ścieżek w trybie standardowym ---
+    def _zapytaj_tak_nie(self, tytul, tresc, tekst_tak="Tak", tekst_nie="Anuluj", rodzic=None):
+        okno = MessageBox(tytul, tresc, rodzic or self)
+        okno.yesButton.setText(tekst_tak)
+        okno.cancelButton.setText(tekst_nie)
+        return bool(okno.exec())
 
     def _katalog_poczatkowy(self, preferowane):
         for sciezka in preferowane:
@@ -1651,156 +255,1284 @@ class AplikacjaAudio:
                 return sciezka
         return KATALOG_SKRYPTU
 
-    def wybierz_folder_wejsciowy(self):
-        poczatkowy = self._katalog_poczatkowy([self.folder_wejsciowy.get()])
-        sciezka = filedialog.askdirectory(
-            title="Wybierz folder z nagraniami",
-            initialdir=poczatkowy,
+    def _sprawdz_czy_wolno_edytowac(self, akcja):
+        if not self.przetwarzanie_aktywne:
+            return True
+        self._pokaz_ostrzezenie(
+            "Analiza w toku",
+            f"Poczekaj na zakończenie aktualnej analizy przed {akcja}.",
         )
+        return False
+
+    # --- Nawigacja (przełącznik trybu w nagłówku + wyśrodkowany dolny kafelek akcji) ---
+
+    def _zbuduj_nawigacje(self):
+        uklad_glowny = QVBoxLayout(self)
+        uklad_glowny.setContentsMargins(0, self.titleBar.height(), 0, 0)
+        uklad_glowny.setSpacing(0)
+
+        self.stackedWidget = PopUpAniStackedWidget(self)
+        uklad_glowny.addWidget(self.stackedWidget, 1)
+
+        # Widok roboczy: wspólny nagłówek + zawartość (Analiza / Kolejka) + wyśrodkowany kafelek akcji
+        self.widok_roboczy = QWidget(self)
+        self.widok_roboczy.setObjectName("widok_roboczy")
+        ukl_roboczy = QVBoxLayout(self.widok_roboczy)
+        ukl_roboczy.setContentsMargins(0, 0, 0, 0)
+        ukl_roboczy.setSpacing(0)
+
+        naglowek_widget = QWidget(self.widok_roboczy)
+        ukl_nagl = QHBoxLayout(naglowek_widget)
+        ukl_nagl.setContentsMargins(28, 14, 28, 6)
+        ukl_nagl.setSpacing(12)
+
+        kol_tytul = QVBoxLayout()
+        kol_tytul.setSpacing(2)
+        self.lbl_tytul_glowny = TitleLabel("Analiza nagrania", naglowek_widget)
+        self.lbl_podtytul_glowny = CaptionLabel(
+            "Wyodrębnianie wypowiedzi z nagrań radiowych oraz archiwów ZIP",
+            naglowek_widget,
+        )
+        kol_tytul.addWidget(self.lbl_tytul_glowny)
+        kol_tytul.addWidget(self.lbl_podtytul_glowny)
+        ukl_nagl.addLayout(kol_tytul, 1)
+
+        # Przełącznik trybu wyśrodkowany wertykalnie względem tytułu i podtytułu, po prawej stronie
+        wiersz_przelacznik = QHBoxLayout()
+        wiersz_przelacznik.setSpacing(8)
+        wiersz_przelacznik.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+
+        self.lbl_tryb_pojedynczy = BodyLabel("Pojedyncze pasmo", naglowek_widget)
+        self.lbl_tryb_pojedynczy.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lbl_tryb_pojedynczy.mouseReleaseEvent = lambda _e: self._ustaw_tryb_kolejki(False)
+
+        self.sw_tryb_kolejki = SwitchButton(naglowek_widget)
+        self.sw_tryb_kolejki.setOnText("")
+        self.sw_tryb_kolejki.setOffText("")
+        self.sw_tryb_kolejki.setFixedWidth(48)
+        self.sw_tryb_kolejki.setToolTip("Przełącz między analizą pojedynczego pasma a trybem kolejki")
+        self.sw_tryb_kolejki.checkedChanged.connect(self._przy_zmianie_trybu_kolejki)
+
+        self.lbl_tryb_kolejka = BodyLabel("Kolejka", naglowek_widget)
+        self.lbl_tryb_kolejka.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lbl_tryb_kolejka.mouseReleaseEvent = lambda _e: self._ustaw_tryb_kolejki(True)
+
+        wiersz_przelacznik.addWidget(self.lbl_tryb_pojedynczy)
+        wiersz_przelacznik.addWidget(self.sw_tryb_kolejki)
+        wiersz_przelacznik.addWidget(self.lbl_tryb_kolejka)
+        ukl_nagl.addLayout(wiersz_przelacznik)
+        ukl_nagl.setAlignment(wiersz_przelacznik, Qt.AlignmentFlag.AlignVCenter)
+
+        ukl_roboczy.addWidget(naglowek_widget)
+
+        self.stacked_tryb = PopUpAniStackedWidget(self.widok_roboczy)
+        self.stacked_tryb.addWidget(self.strona_analizy)
+        self.stacked_tryb.addWidget(self.strona_kolejki)
+        ukl_roboczy.addWidget(self.stacked_tryb, 1)
+
+        # Dolna sekcja akcji na całą szerokość okna: Start / Przerwij + wybór daty + Ustawienia
+        kontener_dol = QWidget(self.widok_roboczy)
+        ukl_dol_zew = QVBoxLayout(kontener_dol)
+        ukl_dol_zew.setContentsMargins(28, 6, 28, 18)
+
+        kafelek_akcji = CardWidget(kontener_dol)
+        ukl_kafelek = QHBoxLayout(kafelek_akcji)
+        ukl_kafelek.setContentsMargins(16, 12, 16, 12)
+        ukl_kafelek.setSpacing(12)
+
+        self.stos_start = QStackedWidget(kafelek_akcji)
+        self.stos_start.setFixedHeight(38)
+
+        self.btn_start = PrimaryPushButton(FluentIcon.PLAY_SOLID, "Rozpocznij analizę", self.stos_start)
+        self.btn_start.setMinimumWidth(190)
+        self.btn_start.setFixedHeight(38)
+        self.btn_start.clicked.connect(self._uruchom_aktywny_tryb)
+        self.stos_start.addWidget(self.btn_start)
+
+        self.btn_przerwij = PrimaryPushButton(
+            FluentIcon.PAUSE_BOLD.icon(Theme.DARK), "Przerwij analizę", self.stos_start
+        )
+        self.btn_przerwij.setMinimumWidth(190)
+        self.btn_przerwij.setFixedHeight(38)
+        czerwony_qss = (
+            "PrimaryPushButton {"
+            "  background-color: #C42B1C;"
+            "  border: 1px solid #C42B1C;"
+            "  border-bottom: 1px solid #9A2015;"
+            "  color: white;"
+            "}"
+            "PrimaryPushButton:hover {"
+            "  background-color: #D13438;"
+            "  border: 1px solid #D13438;"
+            "  border-bottom: 1px solid #9A2015;"
+            "}"
+            "PrimaryPushButton:pressed {"
+            "  background-color: #A4262C;"
+            "  border: 1px solid #A4262C;"
+            "  color: rgba(255, 255, 255, 0.78);"
+            "}"
+            "PrimaryPushButton:disabled {"
+            "  background-color: rgba(196, 43, 28, 0.55);"
+            "  border: 1px solid transparent;"
+            "  color: rgba(255, 255, 255, 0.78);"
+            "}"
+        )
+        setCustomStyleSheet(self.btn_przerwij, czerwony_qss, czerwony_qss)
+        self.btn_przerwij.clicked.connect(self.przerwij_analize)
+        self.stos_start.addWidget(self.btn_przerwij)
+
+        ukl_kafelek.addWidget(self.stos_start)
+
+        self.picker_daty = WyborDatyPicker(kafelek_akcji)
+        self.picker_daty.dateChanged.connect(self._przy_zmianie_daty_nagrania)
+        self.picker_daty.zresetowano.connect(self._przy_resecie_daty_nagrania)
+        ukl_kafelek.addWidget(self.picker_daty)
+
+        self.btn_wyczysc_date = TransparentToolButton(FluentIcon.CLOSE, kafelek_akcji)
+        self.btn_wyczysc_date.setFixedSize(32, 32)
+        self.btn_wyczysc_date.setToolTip("Przywróć automatyczną datę z pliku")
+        self.btn_wyczysc_date.clicked.connect(self.picker_daty.reset)
+        self.btn_wyczysc_date.hide()
+        ukl_kafelek.addWidget(self.btn_wyczysc_date)
+
+        ukl_kafelek.addStretch(1)
+
+        self.btn_ustawienia = ToolButton(FluentIcon.SETTING, kafelek_akcji)
+        self.btn_ustawienia.setFixedSize(38, 38)
+        self.btn_ustawienia.setToolTip("Ustawienia")
+        self.btn_ustawienia.clicked.connect(self.przelacz_ustawienia)
+        ukl_kafelek.addWidget(self.btn_ustawienia)
+
+        ukl_dol_zew.addWidget(kafelek_akcji)
+        ukl_roboczy.addWidget(kontener_dol)
+
+        self.stackedWidget.addWidget(self.widok_roboczy)
+        self.stackedWidget.addWidget(self.strona_ustawien)
+        self.stackedWidget.setCurrentWidget(self.widok_roboczy)
+        self.stacked_tryb.setCurrentWidget(self.strona_analizy)
+
+        self._odswiez_etykiety_trybu(False)
+        self.titleBar.raise_()
+
+    def _przy_zmianie_daty_nagrania(self, _qdate):
+        self.btn_wyczysc_date.show()
+
+    def _przy_resecie_daty_nagrania(self):
+        self.btn_wyczysc_date.hide()
+
+    def _uruchom_aktywny_tryb(self):
+        if self.sw_tryb_kolejki.isChecked():
+            self.uruchom_kolejke()
+        else:
+            self.uruchom_analize_standard()
+
+    def przerwij_analize(self):
+        if not self.przetwarzanie_aktywne or self._przerywanie_w_toku:
+            return
+        self._przerywanie_w_toku = True
+        self.btn_przerwij.setEnabled(False)
+        self.btn_przerwij.setText("Przerywanie...")
+        if self.watek_roboczy is not None:
+            self.watek_roboczy.przerwij()
+        self._ustaw_status_roboczy("Przerywanie analizy...")
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        dymek = getattr(self, "dymek_postepu", None)
+        if dymek is not None:
+            try:
+                dymek.dopasuj_rozmiar_i_pozycje()
+            except RuntimeError:
+                self.dymek_postepu = None
+
+    def _ustaw_tryb_kolejki(self, czy_kolejka):
+        if self.przetwarzanie_aktywne:
+            return
+        self.sw_tryb_kolejki.setChecked(bool(czy_kolejka))
+
+    def _przy_zmianie_trybu_kolejki(self, czy_kolejka):
+        self._ukryj_wszystkie_overlaye()
+        if czy_kolejka:
+            self.stacked_tryb.setCurrentWidget(self.strona_kolejki)
+            self.lbl_tytul_glowny.setText("Tryb kolejki")
+            self.lbl_podtytul_glowny.setText(
+                "Przetwarzaj wiele niezależnych zestawów nagrań z różnymi bedami za jednym razem"
+            )
+            self.btn_start.setText("Przetwórz kolejkę")
+        else:
+            self.stacked_tryb.setCurrentWidget(self.strona_analizy)
+            self.lbl_tytul_glowny.setText("Analiza nagrania")
+            self.lbl_podtytul_glowny.setText(
+                "Wyodrębnianie wypowiedzi z nagrań radiowych oraz archiwów ZIP"
+            )
+            self.btn_start.setText("Rozpocznij analizę")
+        self._odswiez_etykiety_trybu(czy_kolejka)
+
+    def _odswiez_etykiety_trybu(self, czy_kolejka):
+        ciemny = isDarkTheme()
+        akcent = "#4CC2FF" if ciemny else "#0078D4"
+        tlo_akt = "rgba(76, 194, 255, 0.14)" if ciemny else "rgba(0, 120, 212, 0.10)"
+        kolor_nieakt = "rgba(255, 255, 255, 0.65)" if ciemny else "rgba(0, 0, 0, 0.62)"
+
+        styl_akt = (
+            f"color: {akcent};"
+            f"background-color: {tlo_akt};"
+            f"border-bottom: 2px solid {akcent};"
+            f"border-radius: 6px;"
+            f"padding: 4px 10px;"
+        )
+        styl_nieakt = (
+            f"color: {kolor_nieakt};"
+            f"background-color: transparent;"
+            f"border-bottom: 2px solid transparent;"
+            f"border-radius: 6px;"
+            f"padding: 4px 10px;"
+        )
+
+        self.lbl_tryb_pojedynczy.setStyleSheet(styl_nieakt if czy_kolejka else styl_akt)
+        self.lbl_tryb_kolejka.setStyleSheet(styl_akt if czy_kolejka else styl_nieakt)
+
+    def przelacz_ustawienia(self):
+        self._ukryj_wszystkie_overlaye()
+        otwarte = self.stackedWidget.currentWidget() is self.strona_ustawien
+        if otwarte:
+            self.stackedWidget.setCurrentWidget(self.widok_roboczy)
+        else:
+            self.stackedWidget.setCurrentWidget(self.strona_ustawien)
+
+    def switchTo(self, strona):
+        self._ukryj_wszystkie_overlaye()
+        if strona is self.strona_ustawien:
+            self.stackedWidget.setCurrentWidget(self.strona_ustawien)
+        elif strona is self.strona_kolejki:
+            self.stackedWidget.setCurrentWidget(self.widok_roboczy)
+            self.sw_tryb_kolejki.setChecked(True)
+        else:
+            self.stackedWidget.setCurrentWidget(self.widok_roboczy)
+            self.sw_tryb_kolejki.setChecked(False)
+
+    # --- Strona 1: Analiza (tryb standardowy) ---
+
+    def _zbuduj_strone_analizy(self):
+        self.strona_analizy, uklad_zew, uklad, self.scroll_analizy = _utworz_przewijana_strone(
+            "strona_analizy", self
+        )
+        uklad.setContentsMargins(28, 10, 28, 14)
+
+        # Karta 1: Nagrania wejściowe (z obsługą Drag & Drop)
+        self.karta_std_zrodlo = KartaZUpuszczaniem(
+            on_pliki=self._ustaw_pliki_standard_z_drop,
+            on_folder=self._ustaw_folder_standard_z_drop,
+            on_blad=self._pokaz_blad_toast,
+            tekst_zachety="Przeciągnij tutaj pliki audio, archiwa ZIP lub folder",
+            tekst_aktywny="Puść tutaj, aby wczytać nagrania",
+            tekst_pomocniczy="Obsługiwane formaty: MP3, WAV, FLAC, OGG, M4A, ZIP oraz foldery",
+            on_drag_enter_okno=self._anuluj_ukrycie_overlay,
+            on_drag_leave_okno=self._zaplanuj_ukrycie_overlay,
+            on_drop_zakonczony=self._ukryj_wszystkie_overlaye,
+            parent=self.strona_analizy,
+        )
+        uklad_zrodlo = QVBoxLayout(self.karta_std_zrodlo)
+        uklad_zrodlo.setContentsMargins(18, 16, 18, 16)
+        uklad_zrodlo.setSpacing(12)
+
+        wiersz_nagl_zrodlo = QHBoxLayout()
+        wiersz_nagl_zrodlo.addWidget(StrongBodyLabel("Nagrania wejściowe", self.karta_std_zrodlo))
+        wiersz_nagl_zrodlo.addStretch(1)
+        self.lbl_std_licznik = CaptionLabel("", self.karta_std_zrodlo)
+        wiersz_nagl_zrodlo.addWidget(self.lbl_std_licznik)
+        uklad_zrodlo.addLayout(wiersz_nagl_zrodlo)
+
+        self.seg_std_zrodlo = SegmentedWidget(self.karta_std_zrodlo)
+        self.seg_std_zrodlo.addItem("folder", "Folder z nagraniami")
+        self.seg_std_zrodlo.addItem("pliki", "Wybrane pliki / ZIP")
+        self.seg_std_zrodlo.setCurrentItem("folder")
+        uklad_zrodlo.addWidget(self.seg_std_zrodlo)
+
+        self.stos_std_zrodlo = QStackedWidget(self.karta_std_zrodlo)
+
+        # Podstrona: Folder
+        str_folder = QWidget()
+        ukl_folder = QVBoxLayout(str_folder)
+        ukl_folder.setContentsMargins(0, 4, 0, 0)
+        ukl_folder.setSpacing(8)
+
+        wiersz_folder = QHBoxLayout()
+        wiersz_folder.setSpacing(8)
+        self.edit_std_folder = LineEdit(str_folder)
+        self.edit_std_folder.setAcceptDrops(False)
+        self.edit_std_folder.setText(DOMYSLNY_FOLDER_WEJSCIOWY)
+        self.edit_std_folder.setPlaceholderText("Wybierz folder z nagraniami audio lub archiwami ZIP...")
+        self.edit_std_folder.textChanged.connect(self._odswiez_licznik_folderu_standard)
+        wiersz_folder.addWidget(self.edit_std_folder, 1)
+
+        self.btn_std_folder = PushButton(FluentIcon.FOLDER, "Wybierz folder...", str_folder)
+        self.btn_std_folder.clicked.connect(self.wybierz_folder_wejsciowy)
+        wiersz_folder.addWidget(self.btn_std_folder)
+        ukl_folder.addLayout(wiersz_folder)
+
+        lbl_folder_opis = CaptionLabel(
+            "Przetwarzane są wszystkie pliki MP3, WAV, FLAC, OGG, M4A oraz archiwa ZIP bezpośrednio w wybranym folderze. "
+            "Możesz też przeciągnąć folder lub pliki na tę kartę.",
+            str_folder,
+        )
+        lbl_folder_opis.setWordWrap(True)
+        ukl_folder.addWidget(lbl_folder_opis)
+        self.stos_std_zrodlo.addWidget(str_folder)
+
+        # Podstrona: Wybrane pliki / ZIP
+        str_pliki = QWidget()
+        ukl_pliki = QVBoxLayout(str_pliki)
+        ukl_pliki.setContentsMargins(0, 4, 0, 0)
+        ukl_pliki.setSpacing(10)
+
+        self.drop_std_pliki = DropZoneWidget(
+            "Przeciągnij tutaj pliki audio lub archiwa ZIP",
+            "Albo kliknij ten obszar, aby wybrać dowolną liczbę plików (połączą się alfabetycznie według nazw).",
+            akceptuj_foldery=True,
+            parent=str_pliki,
+        )
+        self.drop_std_pliki.pliki_upuszczone.connect(self._ustaw_pliki_standard_z_drop)
+        self.drop_std_pliki.folder_upuszczony.connect(self._ustaw_folder_standard_z_drop)
+        self.drop_std_pliki.blad_upuszczenia.connect(self._pokaz_blad_toast)
+        self.drop_std_pliki.kliknieto.connect(self.wybierz_pliki_standard)
+        ukl_pliki.addWidget(self.drop_std_pliki)
+
+        wiersz_pliki_btn = QHBoxLayout()
+        self.btn_std_pliki = PushButton(FluentIcon.FOLDER_ADD, "Wybierz pliki...", str_pliki)
+        self.btn_std_pliki.clicked.connect(self.wybierz_pliki_standard)
+        self.btn_std_wyczysc = PushButton(FluentIcon.BROOM, "Wyczyść wybór", str_pliki)
+        self.btn_std_wyczysc.clicked.connect(self.wyczysc_pliki_standard)
+        wiersz_pliki_btn.addWidget(self.btn_std_pliki)
+        wiersz_pliki_btn.addWidget(self.btn_std_wyczysc)
+        wiersz_pliki_btn.addStretch(1)
+        ukl_pliki.addLayout(wiersz_pliki_btn)
+
+        self.stos_std_zrodlo.addWidget(str_pliki)
+        uklad_zrodlo.addWidget(self.stos_std_zrodlo)
+
+        self.seg_std_zrodlo.currentItemChanged.connect(self._przy_zmianie_trybu_zrodla_std)
+        uklad.addWidget(self.karta_std_zrodlo)
+
+        # Karta 2: Wybór podkładu (Beda)
+        karta_bed = CardWidget(self.strona_analizy)
+        uklad_bed = QVBoxLayout(karta_bed)
+        uklad_bed.setContentsMargins(18, 16, 18, 16)
+        uklad_bed.setSpacing(12)
+
+        uklad_bed.addWidget(StrongBodyLabel("Wybór beda", karta_bed))
+
+        self.seg_std_bed = SegmentedWidget(karta_bed)
+        self.seg_std_bed.addItem("zapisany", "Zapisany bed")
+        self.seg_std_bed.addItem("custom", "Jednorazowy custom")
+        self.seg_std_bed.addItem("brak", "Brak beda")
+        self.seg_std_bed.setCurrentItem("zapisany")
+        uklad_bed.addWidget(self.seg_std_bed)
+
+        self.stos_std_bed = QStackedWidget(karta_bed)
+
+        # Podstrona: Zapisany bed
+        str_bed_zap = QWidget()
+        ukl_bed_zap = QHBoxLayout(str_bed_zap)
+        ukl_bed_zap.setContentsMargins(0, 4, 0, 0)
+        ukl_bed_zap.setSpacing(12)
+        self.combo_std_bed = ComboBox(str_bed_zap)
+        self.combo_std_bed.setMinimumWidth(260)
+        self.combo_std_bed.currentTextChanged.connect(self._aktualizuj_podglad_beda_std)
+        self.lbl_std_bed_info = CaptionLabel("", str_bed_zap)
+        ukl_bed_zap.addWidget(self.combo_std_bed)
+        ukl_bed_zap.addWidget(self.lbl_std_bed_info, 1)
+        self.stos_std_bed.addWidget(str_bed_zap)
+
+        # Podstrona: Jednorazowy custom
+        str_bed_cus = QWidget()
+        ukl_bed_cus = QHBoxLayout(str_bed_cus)
+        ukl_bed_cus.setContentsMargins(0, 4, 0, 0)
+        ukl_bed_cus.setSpacing(8)
+        self.edit_std_custom_bed = LineEdit(str_bed_cus)
+        self.edit_std_custom_bed.setPlaceholderText("Ścieżka do pliku audio podkładu...")
+        self.btn_std_custom_bed = PushButton(FluentIcon.FOLDER, "Wybierz plik...", str_bed_cus)
+        self.btn_std_custom_bed.clicked.connect(self.wybierz_customowy_bed_std)
+        self.edit_std_custom_sufiks = LineEdit(str_bed_cus)
+        self.edit_std_custom_sufiks.setText("_CUSTOM")
+        self.edit_std_custom_sufiks.setPlaceholderText("_CUSTOM")
+        self.edit_std_custom_sufiks.setFixedWidth(120)
+        ukl_bed_cus.addWidget(self.edit_std_custom_bed, 1)
+        ukl_bed_cus.addWidget(self.btn_std_custom_bed)
+        ukl_bed_cus.addWidget(BodyLabel("Sufiks:", str_bed_cus))
+        ukl_bed_cus.addWidget(self.edit_std_custom_sufiks)
+        self.stos_std_bed.addWidget(str_bed_cus)
+
+        # Podstrona: Brak beda
+        str_bed_brak = QWidget()
+        ukl_bed_brak = QHBoxLayout(str_bed_brak)
+        ukl_bed_brak.setContentsMargins(0, 4, 0, 0)
+        ukl_bed_brak.setSpacing(10)
+        lbl_brak_opis = CaptionLabel(
+            "Wykrywanie samej mowy mówionej (również na nieznanym podkładzie) i odfiltrowanie muzyki.",
+            str_bed_brak,
+        )
+        lbl_brak_opis.setWordWrap(True)
+        self.edit_std_brak_sufiks = LineEdit(str_bed_brak)
+        self.edit_std_brak_sufiks.setText(DOMYSLNY_SUFIKS_BRAK_BEDA)
+        self.edit_std_brak_sufiks.setPlaceholderText("_MOWA")
+        self.edit_std_brak_sufiks.setFixedWidth(120)
+        ukl_bed_brak.addWidget(lbl_brak_opis, 1)
+        ukl_bed_brak.addWidget(BodyLabel("Sufiks:", str_bed_brak))
+        ukl_bed_brak.addWidget(self.edit_std_brak_sufiks)
+        self.stos_std_bed.addWidget(str_bed_brak)
+
+        uklad_bed.addWidget(self.stos_std_bed)
+        self.seg_std_bed.currentItemChanged.connect(
+            lambda klucz: self.stos_std_bed.setCurrentIndex({"zapisany": 0, "custom": 1, "brak": 2}[klucz])
+        )
+        uklad.addWidget(karta_bed)
+        uklad.addStretch(1)
+
+    # --- Strona 2: Kolejka ---
+
+    def _zbuduj_strone_kolejki(self):
+        self.strona_kolejki = QWidget(self)
+        self.strona_kolejki.setObjectName("strona_kolejki")
+        uklad_zew = QVBoxLayout(self.strona_kolejki)
+        uklad_zew.setContentsMargins(0, 0, 0, 0)
+        uklad_zew.setSpacing(0)
+
+        kontener_gora = QWidget(self.strona_kolejki)
+        uklad = QVBoxLayout(kontener_gora)
+        uklad.setContentsMargins(28, 10, 28, 12)
+        uklad.setSpacing(12)
+
+        # Karta 1: Formularz dodawania pozycji (obsługuje Drag & Drop)
+        self.karta_kol_form = KartaZUpuszczaniem(
+            on_pliki=self._ustaw_pliki_kolejki_z_drop,
+            on_folder=None,
+            on_blad=self._pokaz_blad_toast,
+            tekst_zachety="Przeciągnij tutaj pliki audio lub archiwa ZIP",
+            tekst_aktywny="Puść tutaj, aby dodać pliki do pozycji w kolejce",
+            tekst_pomocniczy="Obsługiwane formaty: MP3, WAV, FLAC, OGG, M4A oraz archiwa ZIP",
+            on_drag_enter_okno=self._anuluj_ukrycie_overlay,
+            on_drag_leave_okno=self._zaplanuj_ukrycie_overlay,
+            on_drop_zakonczony=self._ukryj_wszystkie_overlaye,
+            parent=kontener_gora,
+        )
+        uklad_form = QVBoxLayout(self.karta_kol_form)
+        uklad_form.setContentsMargins(18, 14, 18, 14)
+        uklad_form.setSpacing(10)
+
+        wiersz_kol_pliki = QHBoxLayout()
+        wiersz_kol_pliki.setSpacing(8)
+        wiersz_kol_pliki.addWidget(StrongBodyLabel("Pliki / ZIP:", self.karta_kol_form))
+        self.edit_kol_pliki = LineEdit(self.karta_kol_form)
+        self.edit_kol_pliki.setAcceptDrops(False)
+        self.edit_kol_pliki.setReadOnly(True)
+        self.edit_kol_pliki.setPlaceholderText(
+            "Wybierz lub przeciągnij pliki audio / archiwa ZIP (1 pozycja -> 1 plik wynikowy)..."
+        )
+        self.btn_kol_pliki = PushButton(FluentIcon.FOLDER_ADD, "Wybierz pliki...", self.karta_kol_form)
+        self.btn_kol_pliki.clicked.connect(self.wybierz_pliki_kolejki)
+        self.btn_kol_wyczysc_pliki = PushButton(FluentIcon.BROOM, "Wyczyść", self.karta_kol_form)
+        self.btn_kol_wyczysc_pliki.clicked.connect(self.wyczysc_pliki_kolejki)
+        wiersz_kol_pliki.addWidget(self.edit_kol_pliki, 1)
+        wiersz_kol_pliki.addWidget(self.btn_kol_pliki)
+        wiersz_kol_pliki.addWidget(self.btn_kol_wyczysc_pliki)
+        uklad_form.addLayout(wiersz_kol_pliki)
+
+        self.seg_kol_bed = SegmentedWidget(self.karta_kol_form)
+        self.seg_kol_bed.addItem("zapisany", "Zapisany bed")
+        self.seg_kol_bed.addItem("custom", "Customowy bed")
+        self.seg_kol_bed.addItem("brak", "Brak beda (sama mowa)")
+        self.seg_kol_bed.setCurrentItem("zapisany")
+        uklad_form.addWidget(self.seg_kol_bed)
+
+        self.stos_kol_bed = QStackedWidget(self.karta_kol_form)
+
+        # Kolejka -> Zapisany bed
+        str_kz = QWidget()
+        ukl_kz = QHBoxLayout(str_kz)
+        ukl_kz.setContentsMargins(0, 2, 0, 0)
+        ukl_kz.setSpacing(12)
+        self.combo_kol_bed = ComboBox(str_kz)
+        self.combo_kol_bed.setMinimumWidth(250)
+        self.combo_kol_bed.currentTextChanged.connect(self._aktualizuj_podglad_beda_kol)
+        self.lbl_kol_bed_info = CaptionLabel("", str_kz)
+        ukl_kz.addWidget(self.combo_kol_bed)
+        ukl_kz.addWidget(self.lbl_kol_bed_info, 1)
+        self.stos_kol_bed.addWidget(str_kz)
+
+        # Kolejka -> Custom bed
+        str_kc = QWidget()
+        ukl_kc = QHBoxLayout(str_kc)
+        ukl_kc.setContentsMargins(0, 2, 0, 0)
+        ukl_kc.setSpacing(8)
+        self.edit_kol_custom_bed = LineEdit(str_kc)
+        self.edit_kol_custom_bed.setAcceptDrops(False)
+        self.edit_kol_custom_bed.setPlaceholderText("Ścieżka do pliku customowego beda...")
+        self.btn_kol_custom_bed = PushButton(FluentIcon.FOLDER, "Wybierz plik...", str_kc)
+        self.btn_kol_custom_bed.clicked.connect(self.wybierz_custom_bed_kolejki)
+        self.edit_kol_custom_sufiks = LineEdit(str_kc)
+        self.edit_kol_custom_sufiks.setAcceptDrops(False)
+        self.edit_kol_custom_sufiks.setPlaceholderText("_CUSTOM")
+        self.edit_kol_custom_sufiks.setFixedWidth(120)
+        ukl_kc.addWidget(self.edit_kol_custom_bed, 1)
+        ukl_kc.addWidget(self.btn_kol_custom_bed)
+        ukl_kc.addWidget(BodyLabel("Sufiks:", str_kc))
+        ukl_kc.addWidget(self.edit_kol_custom_sufiks)
+        self.stos_kol_bed.addWidget(str_kc)
+
+        # Kolejka -> Brak beda
+        str_kb = QWidget()
+        ukl_kb = QHBoxLayout(str_kb)
+        ukl_kb.setContentsMargins(0, 2, 0, 0)
+        ukl_kb.setSpacing(10)
+        ukl_kb.addWidget(
+            CaptionLabel("Wykrywanie samej mowy mówionej (bez pliku podkładu).", str_kb), 1
+        )
+        self.edit_kol_brak_sufiks = LineEdit(str_kb)
+        self.edit_kol_brak_sufiks.setAcceptDrops(False)
+        self.edit_kol_brak_sufiks.setText(DOMYSLNY_SUFIKS_BRAK_BEDA)
+        self.edit_kol_brak_sufiks.setPlaceholderText("_MOWA")
+        self.edit_kol_brak_sufiks.setFixedWidth(120)
+        ukl_kb.addWidget(BodyLabel("Sufiks:", str_kb))
+        ukl_kb.addWidget(self.edit_kol_brak_sufiks)
+        self.stos_kol_bed.addWidget(str_kb)
+
+        uklad_form.addWidget(self.stos_kol_bed)
+        self.seg_kol_bed.currentItemChanged.connect(
+            lambda klucz: self.stos_kol_bed.setCurrentIndex({"zapisany": 0, "custom": 1, "brak": 2}[klucz])
+        )
+
+        wiersz_dodaj = QHBoxLayout()
+        wiersz_dodaj.addWidget(
+            CaptionLabel(
+                "Pliki w każdej pozycji zostaną połączone względem kolejności nazw.",
+                self.karta_kol_form,
+            )
+        )
+        wiersz_dodaj.addStretch(1)
+        self.btn_dodaj_do_kolejki = PrimaryPushButton(
+            FluentIcon.ADD, "Dodaj do kolejki", self.karta_kol_form
+        )
+        self.btn_dodaj_do_kolejki.clicked.connect(self.dodaj_do_kolejki)
+        wiersz_dodaj.addWidget(self.btn_dodaj_do_kolejki)
+        uklad_form.addLayout(wiersz_dodaj)
+
+        uklad.addWidget(self.karta_kol_form)
+
+        # Karta 2: Tabela kolejki
+        karta_tabela = CardWidget(kontener_gora)
+        uklad_tab = QVBoxLayout(karta_tabela)
+        uklad_tab.setContentsMargins(18, 14, 18, 14)
+        uklad_tab.setSpacing(10)
+
+        wiersz_tab_bar = QHBoxLayout()
+        self.lbl_kol_tytul = StrongBodyLabel("Kolejka do przetworzenia (0)", karta_tabela)
+        wiersz_tab_bar.addWidget(self.lbl_kol_tytul)
+        wiersz_tab_bar.addStretch(1)
+
+        self.btn_kol_gora = ToolButton(FluentIcon.UP, karta_tabela)
+        self.btn_kol_gora.setToolTip("Przesuń zaznaczoną pozycję wyżej")
+        self.btn_kol_gora.clicked.connect(lambda: self.przesun_w_kolejce(-1))
+
+        self.btn_kol_dol = ToolButton(FluentIcon.DOWN, karta_tabela)
+        self.btn_kol_dol.setToolTip("Przesuń zaznaczoną pozycję niżej")
+        self.btn_kol_dol.clicked.connect(lambda: self.przesun_w_kolejce(1))
+
+        self.btn_kol_usun = PushButton(FluentIcon.DELETE, "Usuń", karta_tabela)
+        self.btn_kol_usun.clicked.connect(self.usun_z_kolejki)
+
+        self.btn_kol_wyczysc = PushButton(FluentIcon.BROOM, "Wyczyść kolejkę", karta_tabela)
+        self.btn_kol_wyczysc.clicked.connect(self.wyczysc_kolejke)
+
+        wiersz_tab_bar.addWidget(self.btn_kol_gora)
+        wiersz_tab_bar.addWidget(self.btn_kol_dol)
+        wiersz_tab_bar.addWidget(self.btn_kol_usun)
+        wiersz_tab_bar.addWidget(self.btn_kol_wyczysc)
+        uklad_tab.addLayout(wiersz_tab_bar)
+
+        self.tabela_kolejki = TableWidget(karta_tabela)
+        self.tabela_kolejki.setColumnCount(5)
+        self.tabela_kolejki.setHorizontalHeaderLabels(["#", "Pliki audio", "Bed", "Sufiks", "Status"])
+        self.tabela_kolejki.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tabela_kolejki.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tabela_kolejki.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tabela_kolejki.verticalHeader().hide()
+        self.tabela_kolejki.setBorderVisible(True)
+        self.tabela_kolejki.setBorderRadius(8)
+
+        naglowek_tab = self.tabela_kolejki.horizontalHeader()
+        naglowek_tab.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        naglowek_tab.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        naglowek_tab.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        naglowek_tab.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        naglowek_tab.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.tabela_kolejki.setColumnWidth(0, 42)
+        self.tabela_kolejki.setColumnWidth(2, 180)
+        self.tabela_kolejki.setColumnWidth(3, 95)
+        self.tabela_kolejki.setColumnWidth(4, 125)
+
+        uklad_tab.addWidget(self.tabela_kolejki, 1)
+        uklad.addWidget(karta_tabela, 1)
+
+        uklad_zew.addWidget(kontener_gora, 1)
+
+    # --- Strona ustawień (w tym zarządzanie bedami) ---
+
+    def _zbuduj_strone_ustawien(self):
+        self.strona_ustawien, _uklad_zew, uklad, self.scroll_ustawien = _utworz_przewijana_strone(
+            "strona_ustawien", self
+        )
+        uklad.setContentsMargins(28, 14, 28, 22)
+        uklad.setSpacing(16)
+
+        wiersz_nagl = QHBoxLayout()
+        kol_nagl = QVBoxLayout()
+        kol_nagl.setSpacing(2)
+        kol_nagl.addWidget(TitleLabel("Ustawienia", self.strona_ustawien))
+        lbl_ust_opis = CaptionLabel(
+            "Wygląd aplikacji, zarządzanie podkładami (bedami) oraz konfiguracja programu",
+            self.strona_ustawien,
+        )
+        lbl_ust_opis.setWordWrap(True)
+        kol_nagl.addWidget(lbl_ust_opis)
+        wiersz_nagl.addLayout(kol_nagl, 1)
+
+        btn_wroc = PushButton(FluentIcon.RETURN, "Wróć do analizy", self.strona_ustawien)
+        btn_wroc.clicked.connect(self.przelacz_ustawienia)
+        wiersz_nagl.addWidget(btn_wroc, 0, Qt.AlignmentFlag.AlignTop)
+        uklad.addLayout(wiersz_nagl)
+
+        # 1. Folder wyjściowy
+        grupa_folder = SettingCardGroup("Folder wyjściowy", self.strona_ustawien)
+        self.karta_ust_wyjscie = PushSettingCard(
+            "Zmień folder",
+            FluentIcon.FOLDER,
+            "Folder zapisu wyników",
+            self._folder_wyjsciowy,
+            grupa_folder,
+        )
+        self.karta_ust_wyjscie.clicked.connect(self.wybierz_folder_wyjsciowy)
+        grupa_folder.addSettingCard(self.karta_ust_wyjscie)
+        uklad.addWidget(grupa_folder)
+
+        # 2. Zarządzanie bedami
+        uklad.addWidget(StrongBodyLabel("Zarządzanie bedami", self.strona_ustawien))
+
+        karta_dodaj = CardWidget(self.strona_ustawien)
+        ukl_dodaj = QVBoxLayout(karta_dodaj)
+        ukl_dodaj.setContentsMargins(18, 14, 18, 14)
+        ukl_dodaj.setSpacing(10)
+        ukl_dodaj.addWidget(StrongBodyLabel("Dodaj własnego beda", karta_dodaj))
+
+        siatka = QGridLayout()
+        siatka.setHorizontalSpacing(12)
+        siatka.setVerticalSpacing(10)
+        siatka.setColumnStretch(1, 1)
+
+        siatka.addWidget(BodyLabel("Nazwa beda:", karta_dodaj), 0, 0)
+        self.edit_nowy_bed_nazwa = LineEdit(karta_dodaj)
+        self.edit_nowy_bed_nazwa.setPlaceholderText("np. Pasmo wieczorne")
+        siatka.addWidget(self.edit_nowy_bed_nazwa, 0, 1)
+
+        siatka.addWidget(BodyLabel("Sufiks nazwy pliku:", karta_dodaj), 0, 2)
+        self.edit_nowy_bed_sufiks = LineEdit(karta_dodaj)
+        self.edit_nowy_bed_sufiks.setPlaceholderText("np. _WIE")
+        self.edit_nowy_bed_sufiks.setFixedWidth(130)
+        siatka.addWidget(self.edit_nowy_bed_sufiks, 0, 3)
+
+        siatka.addWidget(BodyLabel("Plik audio beda:", karta_dodaj), 1, 0)
+        self.edit_nowy_bed_plik = LineEdit(karta_dodaj)
+        self.edit_nowy_bed_plik.setPlaceholderText("Wybierz plik MP3, WAV, FLAC, OGG lub M4A...")
+        siatka.addWidget(self.edit_nowy_bed_plik, 1, 1, 1, 2)
+
+        self.btn_nowy_bed_plik = PushButton(FluentIcon.FOLDER, "Wybierz plik...", karta_dodaj)
+        self.btn_nowy_bed_plik.clicked.connect(self._wybierz_plik_nowego_beda)
+        siatka.addWidget(self.btn_nowy_bed_plik, 1, 3)
+        ukl_dodaj.addLayout(siatka)
+
+        wiersz_zapisz = QHBoxLayout()
+        wiersz_zapisz.addStretch(1)
+        self.btn_zapisz_nowego_beda = PrimaryPushButton(
+            FluentIcon.SAVE, "Zapisz beda", karta_dodaj
+        )
+        self.btn_zapisz_nowego_beda.clicked.connect(self.dodaj_wlasnego_beda)
+        wiersz_zapisz.addWidget(self.btn_zapisz_nowego_beda)
+        ukl_dodaj.addLayout(wiersz_zapisz)
+        uklad.addWidget(karta_dodaj)
+
+        karta_lista = CardWidget(self.strona_ustawien)
+        ukl_lista = QVBoxLayout(karta_lista)
+        ukl_lista.setContentsMargins(18, 14, 18, 14)
+        ukl_lista.setSpacing(10)
+        ukl_lista.addWidget(StrongBodyLabel("Zapisane bedy", karta_lista))
+
+        self.tabela_bedow = TableWidget(karta_lista)
+        self.tabela_bedow.setColumnCount(5)
+        self.tabela_bedow.setHorizontalHeaderLabels(["Nazwa", "Typ", "Plik", "Sufiks", ""])
+        self.tabela_bedow.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.tabela_bedow.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tabela_bedow.verticalHeader().hide()
+        self.tabela_bedow.setBorderVisible(True)
+        self.tabela_bedow.setBorderRadius(8)
+        self.tabela_bedow.setMinimumHeight(180)
+
+        nagl_b = self.tabela_bedow.horizontalHeader()
+        nagl_b.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        nagl_b.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        nagl_b.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        nagl_b.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        nagl_b.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.tabela_bedow.setColumnWidth(0, 185)
+        self.tabela_bedow.setColumnWidth(1, 90)
+        self.tabela_bedow.setColumnWidth(3, 90)
+        self.tabela_bedow.setColumnWidth(4, 50)
+
+        ukl_lista.addWidget(self.tabela_bedow)
+        uklad.addWidget(karta_lista)
+
+        # 3. Wygląd
+        grupa_wyglad = SettingCardGroup("Wygląd", self.strona_ustawien)
+        karta_motyw = SettingCard(
+            FluentIcon.BRUSH,
+            "Motyw aplikacji",
+            "Dopasuj kolory do Windows lub wybierz tryb jasny / ciemny",
+            grupa_wyglad,
+        )
+        self.combo_motyw = ComboBox(karta_motyw)
+        self.combo_motyw.addItems(["Systemowy (Windows)", "Jasny", "Ciemny"])
+        mapa_indeks = {"auto": 0, "light": 1, "dark": 2}
+        self.combo_motyw.setCurrentIndex(mapa_indeks.get(self.ustawienia_ui.get("motyw", "auto"), 0))
+        self.combo_motyw.setMinimumWidth(190)
+        self.combo_motyw.currentIndexChanged.connect(self._przy_zmianie_motywu_combo)
+        karta_motyw.hBoxLayout.addWidget(self.combo_motyw, 0, Qt.AlignmentFlag.AlignRight)
+        karta_motyw.hBoxLayout.addSpacing(16)
+        grupa_wyglad.addSettingCard(karta_motyw)
+        uklad.addWidget(grupa_wyglad)
+
+        # 4. Ustawienia zaawansowane (domyślnie zwinięta: parametry detekcji + logi)
+        self.karta_zaawansowane = UstawieniaZaawansowaneCard(
+            prog=self._prog,
+            uzyj_side=self._uzyj_side,
+            scalaj_przerwy=self._scalaj_przerwy,
+            on_prog=self._ustaw_prog,
+            on_side=self._ustaw_side,
+            on_scalaj=self._ustaw_scalanie,
+            on_info=self.pokaz_info_parametry,
+            on_kopiuj_logi=self._kopiuj_logi,
+            on_wyczysc_logi=self._wyczysc_logi,
+            parent=self.strona_ustawien,
+        )
+        self.karta_zaawansowane.zmieniono_rozwiniecie.connect(self._przy_rozwinieciu_zaawansowanych)
+        self.pole_logow = self.karta_zaawansowane.pole_logow
+        uklad.addWidget(self.karta_zaawansowane)
+
+        # 5. Pomoc i reset
+        grupa_sys = SettingCardGroup("Pomoc i reset", self.strona_ustawien)
+
+        karta_info = PushSettingCard(
+            "Otwórz opis",
+            FluentIcon.INFO,
+            "Informacje o parametrach detekcji",
+            "Szczegółowe objaśnienie algorytmu Log-CQT, kanału Side oraz trybu bez beda",
+            grupa_sys,
+        )
+        karta_info.clicked.connect(self.pokaz_info_parametry)
+        grupa_sys.addSettingCard(karta_info)
+
+        self.karta_ust_reset = PushSettingCard(
+            "Resetuj",
+            FluentIcon.DELETE,
+            "Reset do ustawień fabrycznych",
+            "Usuwa zapisane własne bedy, czyści kolejkę i przywraca domyślne parametry",
+            grupa_sys,
+        )
+        self.karta_ust_reset.clicked.connect(self.resetuj_ustawienia)
+        grupa_sys.addSettingCard(self.karta_ust_reset)
+        uklad.addWidget(grupa_sys)
+
+        uklad.addStretch(1)
+
+    # --- Synchronizacja ustawień i motywu ---
+
+    def _przy_rozwinieciu_zaawansowanych(self, rozwiniete):
+        if rozwiniete:
+            QTimer.singleShot(
+                30,
+                lambda: self.scroll_ustawien.ensureWidgetVisible(self.karta_zaawansowane),
+            )
+
+    def _zastosuj_motyw(self, klucz_motywu, zapisz=True):
+        mapa = {"auto": Theme.AUTO, "light": Theme.LIGHT, "dark": Theme.DARK}
+        setTheme(mapa.get(klucz_motywu, Theme.AUTO))
+        if hasattr(self, "drop_std_pliki"):
+            self.drop_std_pliki.odswiez_styl()
+        if hasattr(self, "karta_std_zrodlo"):
+            self.karta_std_zrodlo.odswiez_styl_overlay()
+        if hasattr(self, "karta_kol_form"):
+            self.karta_kol_form.odswiez_styl_overlay()
+        if hasattr(self, "sw_tryb_kolejki"):
+            self._odswiez_etykiety_trybu(self.sw_tryb_kolejki.isChecked())
+        if zapisz:
+            self.ustawienia_ui["motyw"] = klucz_motywu
+            zapisz_ustawienia_ui(self.ustawienia_ui)
+
+    def _przy_zmianie_motywu_combo(self, indeks):
+        klucze = {0: "auto", 1: "light", 2: "dark"}
+        self._zastosuj_motyw(klucze.get(indeks, "auto"), zapisz=True)
+
+    def _ustaw_prog(self, wartosc):
+        if self._synchronizacja_ustawien:
+            return
+        self._synchronizacja_ustawien = True
+        try:
+            self._prog = round(float(wartosc), 2)
+            self.karta_zaawansowane.spin_prog.setValue(self._prog)
+            self.karta_zaawansowane.odswiez_podsumowanie(
+                self._prog, self._uzyj_side, self._scalaj_przerwy
+            )
+        finally:
+            self._synchronizacja_ustawien = False
+
+    def _ustaw_side(self, stan):
+        if self._synchronizacja_ustawien:
+            return
+        self._synchronizacja_ustawien = True
+        try:
+            self._uzyj_side = bool(stan)
+            self.karta_zaawansowane.sw_side.setChecked(self._uzyj_side)
+            self.karta_zaawansowane.odswiez_podsumowanie(
+                self._prog, self._uzyj_side, self._scalaj_przerwy
+            )
+        finally:
+            self._synchronizacja_ustawien = False
+
+    def _ustaw_scalanie(self, stan):
+        if self._synchronizacja_ustawien:
+            return
+        self._synchronizacja_ustawien = True
+        try:
+            self._scalaj_przerwy = bool(stan)
+            self.karta_zaawansowane.sw_scalaj.setChecked(self._scalaj_przerwy)
+            self.karta_zaawansowane.odswiez_podsumowanie(
+                self._prog, self._uzyj_side, self._scalaj_przerwy
+            )
+        finally:
+            self._synchronizacja_ustawien = False
+
+    def _ustaw_folder_wyjsciowy(self, sciezka):
+        self._folder_wyjsciowy = os.path.normpath(sciezka.strip()) if sciezka.strip() else ""
+        if hasattr(self, "karta_ust_wyjscie"):
+            self.karta_ust_wyjscie.setContent(self._folder_wyjsciowy or "(nie wybrano)")
+
+    # --- Obsługa źródeł w trybie standardowym ---
+
+    def _przy_zmianie_trybu_zrodla_std(self, klucz):
+        self.stos_std_zrodlo.setCurrentIndex(0 if klucz == "folder" else 1)
+        self._odswiez_licznik_folderu_standard()
+
+    def _policz_pliki_w_folderze(self, folder):
+        if not folder or not os.path.isdir(folder):
+            return None
+        try:
+            return sum(
+                1
+                for f in os.listdir(folder)
+                if os.path.isfile(os.path.join(folder, f))
+                and f.lower().endswith(ROZSZERZENIA_WEJSCIOWE)
+            )
+        except OSError:
+            return None
+
+    def _odswiez_licznik_folderu_standard(self):
+        tryb = self.seg_std_zrodlo.currentRouteKey()
+        if tryb == "pliki":
+            if self.standard_wybrane_pliki:
+                self.lbl_std_licznik.setText(f"Wybrano: {odmien_pliki(len(self.standard_wybrane_pliki))}")
+            else:
+                self.lbl_std_licznik.setText("Nie wybrano plików")
+            return
+
+        folder = self.edit_std_folder.text().strip()
+        ile = self._policz_pliki_w_folderze(folder)
+        if ile is None:
+            self.lbl_std_licznik.setText("Folder nie istnieje")
+            return
+        self.lbl_std_licznik.setText(f"W folderze: {odmien_pliki(ile)}")
+
+    def _zastosuj_pliki_standard(self, pliki, pominiete_z_drop=0):
+        poprawne, bledy = waliduj_pliki_wejsciowe(pliki)
+        lacznie_pominietych = pominiete_z_drop + len(bledy)
+        if not poprawne:
+            powod = bledy[0] if bledy else "Obsługiwane formaty to: MP3, WAV, FLAC, OGG, M4A oraz ZIP."
+            self._pokaz_blad_toast("Nie udało się dodać plików", powod)
+            return
+
+        self.ostatni_katalog = os.path.dirname(poprawne[0])
+        self.standard_wybrane_pliki = poprawne
+        self.drop_std_pliki.ustaw_tekst(
+            f"Wybrano: {odmien_pliki(len(poprawne))}",
+            formatuj_wybrane_pliki(poprawne),
+        )
+        self.seg_std_zrodlo.setCurrentItem("pliki")
+        self._odswiez_licznik_folderu_standard()
+
+        if lacznie_pominietych > 0:
+            self._pokaz_sukces(
+                "Wczytano pliki",
+                f"Dodano {odmien_pliki(len(poprawne))} (pominięto niepoprawne: {lacznie_pominietych}).",
+            )
+        else:
+            self._pokaz_sukces("Wczytano pliki", f"Dodano {odmien_pliki(len(poprawne))} do analizy.")
+
+    def _zastosuj_folder_standard(self, folder):
+        folder_norm = os.path.normpath(folder)
+        ile = self._policz_pliki_w_folderze(folder_norm)
+        if ile is None:
+            self._pokaz_blad_toast("Błąd folderu", f"Nie można odczytać folderu: {folder_norm}")
+            return
+        if ile == 0:
+            self._pokaz_blad_toast(
+                "Brak plików w folderze",
+                "Wybrany folder nie zawiera obsługiwanych plików audio ani archiwów ZIP.",
+            )
+            return
+
+        self.edit_std_folder.setText(folder_norm)
+        self.seg_std_zrodlo.setCurrentItem("folder")
+        self._odswiez_licznik_folderu_standard()
+        nazwa = os.path.basename(folder_norm) or folder_norm
+        self._pokaz_sukces("Wczytano folder", f"{nazwa} (znaleziono: {odmien_pliki(ile)}).")
+
+    def _ustaw_pliki_standard_z_drop(self, pliki, pominiete=0):
+        if self.przetwarzanie_aktywne:
+            return
+        self._zastosuj_pliki_standard(pliki, pominiete_z_drop=pominiete)
+
+    def _ustaw_folder_standard_z_drop(self, folder):
+        if self.przetwarzanie_aktywne:
+            return
+        self._zastosuj_folder_standard(folder)
+
+    def wybierz_folder_wejsciowy(self):
+        poczatkowy = self._katalog_poczatkowy([self.edit_std_folder.text().strip()])
+        sciezka = QFileDialog.getExistingDirectory(self, "Wybierz folder z nagraniami", poczatkowy)
         if sciezka:
-            self.folder_wejsciowy.set(sciezka)
-            self.standard_tryb_zrodla.set("folder")
+            self._zastosuj_folder_standard(sciezka)
 
     def wybierz_pliki_standard(self):
-        poczatkowy = self._katalog_poczatkowy([self.folder_wejsciowy.get(), self.ostatni_katalog_kolejki])
-        pliki = filedialog.askopenfilenames(
-            title="Wybierz pliki audio lub archiwa ZIP do analizy",
-            initialdir=poczatkowy,
-            filetypes=FILTRY_PLIKOW_WEJSCIOWYCH,
+        if self.przetwarzanie_aktywne:
+            return
+        poczatkowy = self._katalog_poczatkowy([self.edit_std_folder.text().strip(), self.ostatni_katalog])
+        pliki, _ = QFileDialog.getOpenFileNames(
+            self, "Wybierz pliki audio lub archiwa ZIP do analizy", poczatkowy, QT_FILTR_WEJSCIE
         )
         if not pliki:
             return
+        self._zastosuj_pliki_standard(pliki)
 
-        unikalne = sorted(
-            dict.fromkeys(os.path.abspath(p) for p in pliki),
-            key=lambda p: os.path.basename(p),
+    def wyczysc_pliki_standard(self):
+        if self.przetwarzanie_aktywne:
+            return
+        self.standard_wybrane_pliki = []
+        self.drop_std_pliki.ustaw_tekst(
+            "Przeciągnij tutaj pliki audio lub archiwa ZIP",
+            "Albo kliknij ten obszar, aby wybrać dowolną liczbę plików (połączą się alfabetycznie według nazw).",
         )
-        self.ostatni_katalog_kolejki = os.path.dirname(unikalne[0])
-        self.standard_wybrane_pliki = unikalne
-        self.standard_pliki_opis_var.set(formatuj_wybrane_pliki(unikalne))
-        self.standard_tryb_zrodla.set("pliki")
+        self._odswiez_licznik_folderu_standard()
 
     def wybierz_folder_wyjsciowy(self):
-        poczatkowy = self._katalog_poczatkowy([self.folder_wyjsciowy.get()])
-        sciezka = filedialog.askdirectory(
-            title="Wybierz folder do zapisu wyników",
-            initialdir=poczatkowy,
-        )
+        if self.przetwarzanie_aktywne:
+            return
+        poczatkowy = self._katalog_poczatkowy([self._folder_wyjsciowy])
+        sciezka = QFileDialog.getExistingDirectory(self, "Wybierz folder do zapisu wyników", poczatkowy)
         if sciezka:
-            self.folder_wyjsciowy.set(sciezka)
+            self._ustaw_folder_wyjsciowy(sciezka)
+            self._pokaz_sukces("Zmieniono folder wyjściowy", self._folder_wyjsciowy)
 
-    def wybierz_customowy_bed(self):
-        sciezka = filedialog.askopenfilename(
-            title="Wybierz plik z własnym bedem",
-            filetypes=FILTRY_PLIKOW_AUDIO,
+    def wybierz_customowy_bed_std(self):
+        sciezka, _ = QFileDialog.getOpenFileName(
+            self, "Wybierz plik z własnym bedem", KATALOG_SKRYPTU, QT_FILTR_AUDIO
         )
         if sciezka:
-            self.custom_bed_sciezka.set(sciezka)
-            self.wybrany_bed.set("Custom")
+            self.edit_std_custom_bed.setText(os.path.normpath(sciezka))
+            self.seg_std_bed.setCurrentItem("custom")
+
+    # --- Zarządzanie bedami ---
+
+    def _sformatuj_podglad_beda(self, nazwa):
+        if nazwa not in self.bedy:
+            return ""
+        info = self.bedy[nazwa]
+        sciezka = sciezka_zapisanego_beda(self.bedy, nazwa)
+        nazwa_pliku = os.path.basename(info["plik"])
+        sufiks_opis = info["sufiks"] if info["sufiks"] else "(brak)"
+        brak_str = "  [BRAK PLIKU]" if not os.path.isfile(sciezka) else ""
+        return f"Plik: {nazwa_pliku}  |  Sufiks: {sufiks_opis}{brak_str}"
+
+    def _aktualizuj_podglad_beda_std(self, nazwa=None):
+        cel = nazwa if nazwa is not None else self.combo_std_bed.currentText()
+        self.lbl_std_bed_info.setText(self._sformatuj_podglad_beda(cel))
+
+    def _aktualizuj_podglad_beda_kol(self, nazwa=None):
+        cel = nazwa if nazwa is not None else self.combo_kol_bed.currentText()
+        self.lbl_kol_bed_info.setText(self._sformatuj_podglad_beda(cel))
+
+    def odswiez_liste_bedow(self, zaznacz_nazwe=None):
+        poprz_std = zaznacz_nazwe or self.combo_std_bed.currentText()
+        poprz_kol = zaznacz_nazwe or self.combo_kol_bed.currentText()
+        nazwy = list(self.bedy.keys())
+        domyslny = DOMYSLNY_BED if DOMYSLNY_BED in self.bedy else (nazwy[0] if nazwy else "")
+
+        for combo, poprz in ((self.combo_std_bed, poprz_std), (self.combo_kol_bed, poprz_kol)):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(nazwy)
+            wybor = poprz if poprz in self.bedy else domyslny
+            if wybor:
+                combo.setCurrentText(wybor)
+            combo.blockSignals(False)
+
+        self._aktualizuj_podglad_beda_std()
+        self._aktualizuj_podglad_beda_kol()
+        self._odswiez_tabele_bedow()
+
+    def _odswiez_tabele_bedow(self):
+        self.tabela_bedow.setRowCount(len(self.bedy))
+        for wiersz, (nazwa, info) in enumerate(self.bedy.items()):
+            jest_domyslny = bool(info.get("domyslne", False))
+            sciezka = sciezka_zapisanego_beda(self.bedy, nazwa)
+            plik_tekst = info["plik"] if jest_domyslny else sciezka
+            if not os.path.isfile(sciezka):
+                plik_tekst = f"[BRAK] {plik_tekst}"
+
+            self.tabela_bedow.setItem(wiersz, 0, QTableWidgetItem(nazwa))
+            typ_item = QTableWidgetItem("Domyślny" if jest_domyslny else "Własny")
+            typ_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.tabela_bedow.setItem(wiersz, 1, typ_item)
+            self.tabela_bedow.setItem(wiersz, 2, QTableWidgetItem(plik_tekst))
+
+            sufiks_item = QTableWidgetItem(info["sufiks"] if info["sufiks"] else "(brak)")
+            sufiks_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.tabela_bedow.setItem(wiersz, 3, sufiks_item)
+
+            if jest_domyslny:
+                self.tabela_bedow.setCellWidget(wiersz, 4, QWidget())
+            else:
+                kontener = QWidget()
+                ukl = QHBoxLayout(kontener)
+                ukl.setContentsMargins(4, 2, 4, 2)
+                ukl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                btn_usun = TransparentToolButton(FluentIcon.DELETE, kontener)
+                btn_usun.setToolTip(f"Usuń beda '{nazwa}'")
+                btn_usun.clicked.connect(lambda _checked=False, n=nazwa: self.usun_wlasnego_beda(n))
+                ukl.addWidget(btn_usun)
+                self.tabela_bedow.setCellWidget(wiersz, 4, kontener)
+
+    def _zapisz_bedy_bezpiecznie(self):
+        if self._blad_konfiguracji and os.path.isfile(PLIK_KONFIGURACJI):
+            zgoda = self._zapytaj_tak_nie(
+                "Uszkodzony plik konfiguracji",
+                f"Poprzedni plik konfiguracji ({os.path.basename(PLIK_KONFIGURACJI)}) był uszkodzony.\n"
+                "Czy chcesz go nadpisać nowymi ustawieniami?",
+                tekst_tak="Nadpisz",
+            )
+            if not zgoda:
+                return False
+            self._blad_konfiguracji = None
+
+        zapisz_bedy_do_pliku(self.bedy)
+        return True
+
+    def _wybierz_plik_nowego_beda(self):
+        sciezka, _ = QFileDialog.getOpenFileName(
+            self, "Wybierz plik z bedem", KATALOG_SKRYPTU, QT_FILTR_AUDIO
+        )
+        if sciezka:
+            self.edit_nowy_bed_plik.setText(os.path.normpath(sciezka))
+
+    def dodaj_wlasnego_beda(self):
+        if not self._sprawdz_czy_wolno_edytowac("dodaniem własnego beda"):
+            return
+
+        nazwa = self.edit_nowy_bed_nazwa.text().strip()
+        sciezka = self.edit_nowy_bed_plik.text().strip()
+        sufiks = self.edit_nowy_bed_sufiks.text().strip()
+
+        if not nazwa:
+            self._pokaz_ostrzezenie("Brak nazwy", "Podaj nazwę dla nowego beda.")
+            self.edit_nowy_bed_nazwa.setFocus()
+            return
+        if nazwa in ("Custom", "Brak", "Brak beda") or nazwa in DOMYSLNE_BEDY:
+            self._pokaz_ostrzezenie("Niedozwolona nazwa", "Ta nazwa jest zarezerwowana. Wybierz inną.")
+            return
+        if not sciezka or not os.path.isfile(sciezka):
+            self._pokaz_ostrzezenie("Brak pliku", "Wybierz poprawny plik audio z bedem.")
+            return
+
+        poprawny, blad = waliduj_sufiks(sufiks)
+        if not poprawny:
+            self._pokaz_ostrzezenie("Niepoprawny sufiks", blad)
+            return
+
+        if not sufiks:
+            zgoda = self._zapytaj_tak_nie(
+                "Brak sufiksu",
+                "Nie podano sufiksu nazwy pliku.\nCzy na pewno chcesz zapisać własnego beda bez sufiksu?",
+                tekst_tak="Zapisz bez sufiksu",
+            )
+            if not zgoda:
+                return
+
+        poprzedni = self.bedy.get(nazwa)
+        self.bedy[nazwa] = {"plik": sciezka, "sufiks": sufiks, "domyslne": False}
+        if not self._zapisz_bedy_bezpiecznie():
+            if poprzedni is None:
+                del self.bedy[nazwa]
+            else:
+                self.bedy[nazwa] = poprzedni
+            return
+
+        self.odswiez_liste_bedow(zaznacz_nazwe=nazwa)
+        self.edit_nowy_bed_nazwa.clear()
+        self.edit_nowy_bed_sufiks.clear()
+        self.edit_nowy_bed_plik.clear()
+        self._pokaz_sukces("Zapisano beda", f"Dodano podkład '{nazwa}'.")
+
+    def usun_wlasnego_beda(self, nazwa):
+        if not self._sprawdz_czy_wolno_edytowac("usunięciem własnego beda"):
+            return
+        if nazwa not in self.bedy or self.bedy[nazwa].get("domyslne", False):
+            return
+
+        zgoda = self._zapytaj_tak_nie(
+            "Usuń własnego beda",
+            f"Czy na pewno chcesz usunąć zapisanego beda '{nazwa}'?",
+            tekst_tak="Usuń",
+        )
+        if not zgoda:
+            return
+
+        kopia = self.bedy.pop(nazwa)
+        if not self._zapisz_bedy_bezpiecznie():
+            self.bedy[nazwa] = kopia
+            return
+
+        self.odswiez_liste_bedow()
+        self._pokaz_info("Usunięto beda", f"Podkład '{nazwa}' został usunięty.")
 
     # --- Obsługa kolejki ---
 
+    def _zastosuj_pliki_kolejki(self, pliki, pominiete_z_drop=0):
+        poprawne, bledy = waliduj_pliki_wejsciowe(pliki)
+        lacznie_pominietych = pominiete_z_drop + len(bledy)
+        if not poprawne:
+            powod = bledy[0] if bledy else "Obsługiwane formaty to: MP3, WAV, FLAC, OGG, M4A oraz ZIP."
+            self._pokaz_blad_toast("Nie udało się dodać plików", powod)
+            return
+
+        self.ostatni_katalog = os.path.dirname(poprawne[0])
+        self.kolejka_wybrane_pliki = poprawne
+        self.edit_kol_pliki.setText(formatuj_wybrane_pliki(poprawne))
+
+        if lacznie_pominietych > 0:
+            self._pokaz_sukces(
+                "Wczytano pliki",
+                f"Wybrano {odmien_pliki(len(poprawne))} (pominięto niepoprawne: {lacznie_pominietych}).",
+            )
+        else:
+            self._pokaz_sukces("Wczytano pliki", f"Wybrano {odmien_pliki(len(poprawne))} dla pozycji w kolejce.")
+
+    def _ustaw_pliki_kolejki_z_drop(self, pliki, pominiete=0):
+        if self.przetwarzanie_aktywne:
+            return
+        self._zastosuj_pliki_kolejki(pliki, pominiete_z_drop=pominiete)
+
     def wybierz_pliki_kolejki(self):
-        poczatkowy = self._katalog_poczatkowy([self.ostatni_katalog_kolejki])
-        pliki = filedialog.askopenfilenames(
-            title="Wybierz pliki audio lub archiwa ZIP dla pozycji w kolejce",
-            initialdir=poczatkowy,
-            filetypes=FILTRY_PLIKOW_WEJSCIOWYCH,
+        if self.przetwarzanie_aktywne:
+            return
+        poczatkowy = self._katalog_poczatkowy([self.ostatni_katalog])
+        pliki, _ = QFileDialog.getOpenFileNames(
+            self, "Wybierz pliki audio lub archiwa ZIP dla kolejki", poczatkowy, QT_FILTR_WEJSCIE
         )
         if not pliki:
             return
-
-        unikalne = sorted(
-            dict.fromkeys(os.path.abspath(p) for p in pliki),
-            key=lambda p: os.path.basename(p),
-        )
-        self.ostatni_katalog_kolejki = os.path.dirname(unikalne[0])
-        self.kolejka_wybrane_pliki = unikalne
-        self.kolejka_pliki_opis_var.set(formatuj_wybrane_pliki(unikalne))
+        self._zastosuj_pliki_kolejki(pliki)
 
     def wyczysc_pliki_kolejki(self):
         if self.przetwarzanie_aktywne:
             return
         self.kolejka_wybrane_pliki = []
-        self.kolejka_pliki_opis_var.set("")
+        self.edit_kol_pliki.clear()
 
     def wybierz_custom_bed_kolejki(self):
-        sciezka = filedialog.askopenfilename(
-            title="Wybierz plik customowego beda",
-            initialdir=KATALOG_SKRYPTU,
-            filetypes=FILTRY_PLIKOW_AUDIO,
+        sciezka, _ = QFileDialog.getOpenFileName(
+            self, "Wybierz plik customowego beda", KATALOG_SKRYPTU, QT_FILTR_AUDIO
         )
         if sciezka:
-            self.kolejka_custom_bed_var.set(sciezka)
-            self.kolejka_typ_beda_var.set("custom")
+            self.edit_kol_custom_bed.setText(os.path.normpath(sciezka))
+            self.seg_kol_bed.setCurrentItem("custom")
 
     def _pobierz_beda_dla_kolejki(self):
-        typ_beda = self.kolejka_typ_beda_var.get()
+        typ = self.seg_kol_bed.currentRouteKey()
 
-        if typ_beda == "zapisany":
-            nazwa_beda = self.kolejka_wybrany_bed_var.get()
-            if nazwa_beda not in self.bedy:
-                messagebox.showwarning("Brak beda", "Wybierz zapisanego beda z listy.", parent=self.root)
+        if typ == "zapisany":
+            nazwa = self.combo_kol_bed.currentText()
+            if nazwa not in self.bedy:
+                self._pokaz_ostrzezenie("Brak beda", "Wybierz zapisanego beda z listy.")
                 return None
-            sciezka_bedu = self.sciezka_zapisanego_beda(nazwa_beda)
-            if not os.path.isfile(sciezka_bedu):
-                messagebox.showerror(
-                    "Brak pliku beda", f"Nie znaleziono pliku beda:\n{sciezka_bedu}", parent=self.root
-                )
+            sciezka = sciezka_zapisanego_beda(self.bedy, nazwa)
+            if not os.path.isfile(sciezka):
+                self._pokaz_blad_okno("Brak pliku beda", f"Nie znaleziono pliku beda:\n{sciezka}")
                 return None
-            return sciezka_bedu, self.bedy[nazwa_beda]["sufiks"], nazwa_beda
+            return sciezka, self.bedy[nazwa]["sufiks"], nazwa
 
-        if typ_beda == "brak":
-            sufiks = self.kolejka_brak_sufiks_var.get().strip()
+        if typ == "brak":
+            sufiks = self.edit_kol_brak_sufiks.text().strip()
             poprawny, blad = waliduj_sufiks(sufiks)
             if not poprawny:
-                messagebox.showwarning("Niepoprawny sufiks", blad, parent=self.root)
+                self._pokaz_ostrzezenie("Niepoprawny sufiks", blad)
                 return None
             return None, sufiks, "Brak beda"
 
-        sciezka_bedu = self.kolejka_custom_bed_var.get().strip()
-        if not sciezka_bedu or not os.path.isfile(sciezka_bedu):
-            messagebox.showwarning(
-                "Brak pliku beda",
-                "Wybierz poprawny plik audio dla customowego beda.",
-                parent=self.root,
+        sciezka = self.edit_kol_custom_bed.text().strip()
+        if not sciezka or not os.path.isfile(sciezka):
+            self._pokaz_ostrzezenie(
+                "Brak pliku beda", "Wybierz poprawny plik audio dla customowego beda."
             )
             return None
 
-        sufiks = self.pole_kol_custom_sufiks.pobierz_wartosc()
+        sufiks = self.edit_kol_custom_sufiks.text().strip()
         poprawny, blad = waliduj_sufiks(sufiks)
         if not poprawny:
-            messagebox.showwarning("Niepoprawny sufiks", blad, parent=self.root)
-            self.pole_kol_custom_sufiks.focus_set()
+            self._pokaz_ostrzezenie("Niepoprawny sufiks", blad)
+            self.edit_kol_custom_sufiks.setFocus()
             return None
 
         if not sufiks:
-            potwierdzenie = messagebox.askyesno(
+            zgoda = self._zapytaj_tak_nie(
                 "Brak sufiksu",
                 "Nie podano sufiksu nazwy pliku dla customowego beda.\n"
                 "Czy na pewno chcesz dodać tę pozycję bez sufiksu?",
-                parent=self.root,
+                tekst_tak="Dodaj bez sufiksu",
             )
-            if not potwierdzenie:
-                self.pole_kol_custom_sufiks.focus_set()
+            if not zgoda:
+                self.edit_kol_custom_sufiks.setFocus()
                 return None
 
-        return sciezka_bedu, sufiks, f"Custom ({os.path.basename(sciezka_bedu)})"
+        return sciezka, sufiks, f"Custom ({os.path.basename(sciezka)})"
 
     def dodaj_do_kolejki(self):
         if self.przetwarzanie_aktywne:
             return
 
-        wybrane_pliki = list(self.kolejka_wybrane_pliki)
-        if not wybrane_pliki:
-            messagebox.showwarning("Brak plików", "Wybierz pliki audio do dodania do kolejki.", parent=self.root)
+        wybrane = list(self.kolejka_wybrane_pliki)
+        if not wybrane:
+            self._pokaz_ostrzezenie("Brak plików", "Wybierz pliki audio lub archiwa ZIP do dodania.")
             return
 
-        for sciezka in wybrane_pliki:
+        for sciezka in wybrane:
             if not os.path.isfile(sciezka):
-                messagebox.showwarning(
-                    "Niepoprawny plik", f"Nie znaleziono pliku:\n{sciezka}", parent=self.root
-                )
+                self._pokaz_ostrzezenie("Niepoprawny plik", f"Nie znaleziono pliku:\n{sciezka}")
                 return
 
         wynik_beda = self._pobierz_beda_dla_kolejki()
@@ -1808,79 +1540,108 @@ class AplikacjaAudio:
             return
 
         sciezka_bedu, sufiks, etykieta_beda = wynik_beda
-        pozycja = {
-            "pliki": sorted(wybrane_pliki, key=lambda p: os.path.basename(p)),
-            "etykieta_beda": etykieta_beda,
-            "sciezka_bedu": sciezka_bedu,
-            "sufiks": sufiks,
-            "status": "Oczekuje",
-        }
-        self.kolejka.append(pozycja)
-        self.odswiez_tabele_kolejki()
+        self.kolejka.append(
+            {
+                "pliki": sorted(wybrane, key=lambda p: os.path.basename(p)),
+                "etykieta_beda": etykieta_beda,
+                "sciezka_bedu": sciezka_bedu,
+                "sufiks": sufiks,
+                "status": "Oczekuje",
+            }
+        )
+        self.odswiez_tabele_kolejki(zaznacz_indeks=len(self.kolejka) - 1)
 
         self.kolejka_wybrane_pliki = []
-        self.kolejka_pliki_opis_var.set("")
-        if self.kolejka_typ_beda_var.get() == "custom":
-            self.kolejka_custom_bed_var.set("")
-            self.pole_kol_custom_sufiks.resetuj()
+        self.edit_kol_pliki.clear()
+        if self.seg_kol_bed.currentRouteKey() == "custom":
+            self.edit_kol_custom_bed.clear()
+            self.edit_kol_custom_sufiks.clear()
+
+        self._pokaz_sukces("Dodano do kolejki", f"Pozycja #{len(self.kolejka)} ({etykieta_beda}).")
+
+    def _kolor_statusu(self, status):
+        if status == "Zapisano":
+            return QColor("#107C10")
+        if status == "Przetwarzanie...":
+            return QColor("#0078D4")
+        if status == "Błąd":
+            return QColor("#D13438")
+        if status == "Brak mowy":
+            return QColor("#CA5010")
+        if status == "Przerwano":
+            return QColor("#8A8886")
+        return None
 
     def odswiez_tabele_kolejki(self, zaznacz_indeks=None):
-        for iid in self.tabela_kolejki.get_children():
-            self.tabela_kolejki.delete(iid)
+        self.lbl_kol_tytul.setText(f"Kolejka do przetworzenia ({len(self.kolejka)})")
+        self.tabela_kolejki.setRowCount(len(self.kolejka))
 
         for idx, poz in enumerate(self.kolejka):
             pliki = poz["pliki"]
-            nazwy_plikow = " + ".join(os.path.basename(p) for p in pliki)
+            nazwy = " + ".join(os.path.basename(p) for p in pliki)
             if len(pliki) > 2:
-                nazwy_plikow = f"({len(pliki)}) {nazwy_plikow}"
+                nazwy = f"({len(pliki)}) {nazwy}"
             sufiks_tekst = poz["sufiks"] if poz["sufiks"] else "(brak)"
-            self.tabela_kolejki.insert(
-                "",
-                "end",
-                iid=str(idx),
-                values=(idx + 1, nazwy_plikow, poz["etykieta_beda"], sufiks_tekst, poz["status"]),
-            )
+
+            lp_item = QTableWidgetItem(str(idx + 1))
+            lp_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            pliki_item = QTableWidgetItem(nazwy)
+            pliki_item.setToolTip("\n".join(pliki))
+            bed_item = QTableWidgetItem(poz["etykieta_beda"])
+            suf_item = QTableWidgetItem(sufiks_tekst)
+            suf_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            stat_item = QTableWidgetItem(poz["status"])
+            stat_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            kolor = self._kolor_statusu(poz["status"])
+            if kolor is not None:
+                stat_item.setForeground(kolor)
+
+            self.tabela_kolejki.setItem(idx, 0, lp_item)
+            self.tabela_kolejki.setItem(idx, 1, pliki_item)
+            self.tabela_kolejki.setItem(idx, 2, bed_item)
+            self.tabela_kolejki.setItem(idx, 3, suf_item)
+            self.tabela_kolejki.setItem(idx, 4, stat_item)
 
         if zaznacz_indeks is not None and 0 <= zaznacz_indeks < len(self.kolejka):
-            self.tabela_kolejki.selection_set(str(zaznacz_indeks))
-            self.tabela_kolejki.see(str(zaznacz_indeks))
+            self.tabela_kolejki.selectRow(zaznacz_indeks)
 
-    def ustaw_status_pozycji_kolejki(self, indeks, status):
-        def _aktualizuj():
-            if 0 <= indeks < len(self.kolejka):
-                self.kolejka[indeks]["status"] = status
-                iid = str(indeks)
-                if self.tabela_kolejki.exists(iid):
-                    self.tabela_kolejki.set(iid, "status", status)
+    def _aktualizuj_status_pozycji_kolejki(self, indeks, status):
+        if 0 <= indeks < len(self.kolejka):
+            self.kolejka[indeks]["status"] = status
+            item = self.tabela_kolejki.item(indeks, 4)
+            if item is not None:
+                item.setText(status)
+                kolor = self._kolor_statusu(status)
+                if kolor is not None:
+                    item.setForeground(kolor)
 
-        self.root.after(0, _aktualizuj)
+    def _zaznaczony_wiersz_kolejki(self):
+        zaznaczone = self.tabela_kolejki.selectionModel().selectedRows()
+        if not zaznaczone:
+            return None
+        return zaznaczone[0].row()
 
     def usun_z_kolejki(self):
         if self.przetwarzanie_aktywne:
             return
-        zaznaczenie = self.tabela_kolejki.selection()
-        if not zaznaczenie:
+        idx = self._zaznaczony_wiersz_kolejki()
+        if idx is None or not (0 <= idx < len(self.kolejka)):
             return
-        indeks = int(zaznaczenie[0])
-        if 0 <= indeks < len(self.kolejka):
-            del self.kolejka[indeks]
-            nowe_zazn = min(indeks, len(self.kolejka) - 1) if self.kolejka else None
-            self.odswiez_tabele_kolejki(zaznacz_indeks=nowe_zazn)
+        del self.kolejka[idx]
+        nowe = min(idx, len(self.kolejka) - 1) if self.kolejka else None
+        self.odswiez_tabele_kolejki(zaznacz_indeks=nowe)
 
     def przesun_w_kolejce(self, kierunek):
         if self.przetwarzanie_aktywne:
             return
-        zaznaczenie = self.tabela_kolejki.selection()
-        if not zaznaczenie:
+        idx = self._zaznaczony_wiersz_kolejki()
+        if idx is None:
             return
-        indeks = int(zaznaczenie[0])
-        nowy_indeks = indeks + kierunek
-        if 0 <= nowy_indeks < len(self.kolejka):
-            self.kolejka[indeks], self.kolejka[nowy_indeks] = (
-                self.kolejka[nowy_indeks],
-                self.kolejka[indeks],
-            )
-            self.odswiez_tabele_kolejki(zaznacz_indeks=nowy_indeks)
+        nowy = idx + kierunek
+        if 0 <= nowy < len(self.kolejka):
+            self.kolejka[idx], self.kolejka[nowy] = self.kolejka[nowy], self.kolejka[idx]
+            self.odswiez_tabele_kolejki(zaznacz_indeks=nowy)
 
     def wyczysc_kolejke(self):
         if self.przetwarzanie_aktywne or not self.kolejka:
@@ -1888,272 +1649,142 @@ class AplikacjaAudio:
         self.kolejka.clear()
         self.odswiez_tabele_kolejki()
 
-    def _ustaw_stan_interfejsu(self, aktywne_przetwarzanie):
-        stan_przyciskow = "disabled" if aktywne_przetwarzanie else "normal"
-        self.przycisk_start.configure(state=stan_przyciskow)
+    # --- Logi i okna informacyjne ---
 
-        for przycisk in (
-            self.przycisk_std_folder,
-            self.przycisk_std_pliki,
-            self.przycisk_kol_pliki,
-            self.przycisk_kol_wyczysc_pliki,
-            self.przycisk_kol_custom_bed,
-            self.przycisk_dodaj_do_kolejki,
-            self.przycisk_kol_usun,
-            self.przycisk_kol_gora,
-            self.przycisk_kol_dol,
-            self.przycisk_kol_wyczysc,
-        ):
-            przycisk.configure(state=stan_przyciskow)
+    def dopisz_log(self, tekst):
+        self.pole_logow.appendPlainText(tekst)
+        suwak = self.pole_logow.verticalScrollBar()
+        suwak.setValue(suwak.maximum())
 
-        aktywna_zakladka = self.notebook.index(self.notebook.select())
-        for idx in (0, 1):
-            stan_zakladki = "disabled" if (aktywne_przetwarzanie and idx != aktywna_zakladka) else "normal"
-            self.notebook.tab(idx, state=stan_zakladki)
+    def _kopiuj_logi(self):
+        tekst = self.pole_logow.toPlainText()
+        if not tekst:
+            self._pokaz_info("Puste logi", "Brak treści do skopiowania.")
+            return
+        QApplication.clipboard().setText(tekst)
+        self._pokaz_sukces("Skopiowano", "Zawartość logów trafiła do schowka.")
 
-    # --- Logowanie, postęp i okno zakończenia ---
+    def _wyczysc_logi(self):
+        self.pole_logow.clear()
 
-    def loguj(self, tekst):
-        def _dopisz():
-            self.pole_logow.configure(state="normal")
-            self.pole_logow.insert(tk.END, tekst + "\n")
-            self.pole_logow.see(tk.END)
-            self.pole_logow.configure(state="disabled")
+    def pokaz_info_parametry(self):
+        dialog = OknoParametrowDialog(self)
+        dialog.exec()
 
-        self.root.after(0, _dopisz)
-
-    def ustaw_postep(self, wartosc, maksimum=None):
-        def _aktualizuj():
-            if maksimum is not None:
-                self.pasek_postepu["maximum"] = maksimum
-            self.pasek_postepu["value"] = wartosc
-
-        self.root.after(0, _aktualizuj)
-
-    def otworz_w_reaperze(self, projekty_reaper, folder_wy, okno_rodzic):
-        if not projekty_reaper:
-            messagebox.showinfo(
-                "Brak plików",
-                "Nie zapisano żadnych plików audio do otwarcia w programie REAPER.",
-                parent=okno_rodzic,
-            )
+    def resetuj_ustawienia(self):
+        if not self._sprawdz_czy_wolno_edytowac("zresetowaniem ustawień"):
             return
 
-        sciezka_reapera = znajdz_reapera()
-        if not sciezka_reapera:
-            zapisz_mimo_to = messagebox.askyesno(
-                "Nie znaleziono programu REAPER",
-                "Nie wykryto zainstalowanego programu REAPER na tym komputerze.\n"
-                "Czy mimo to wygenerować plik projektu (.rpp) w folderze wynikowym?",
-                parent=okno_rodzic,
-            )
-            if not zapisz_mimo_to:
+        zgoda = self._zapytaj_tak_nie(
+            "Reset do ustawień fabrycznych",
+            "Czy na pewno chcesz zresetować program do ustawień fabrycznych?\n\n"
+            "Spowoduje to usunięcie wszystkich zapisanych własnych bedów, wyczyszczenie kolejki "
+            "oraz przywrócenie domyślnych ścieżek i parametrów detekcji.",
+            tekst_tak="Resetuj",
+        )
+        if not zgoda:
+            return
+
+        if os.path.isfile(PLIK_KONFIGURACJI):
+            try:
+                os.remove(PLIK_KONFIGURACJI)
+            except Exception as e:
+                self._pokaz_blad_okno("Błąd", f"Nie udało się usunąć pliku konfiguracji:\n{e}")
                 return
 
-        sciezki_rpp = []
-        try:
-            for projekt in projekty_reaper:
-                sciezka_rpp = utworz_projekt_reaper(projekt)
-                sciezki_rpp.append(sciezka_rpp)
-                self.loguj(f"Utworzono projekt REAPER: {sciezka_rpp}")
-        except Exception as e:
-            messagebox.showerror(
-                "Błąd tworzenia projektu REAPER",
-                f"Nie udało się wygenerować pliku projektu (.rpp):\n{e}",
-                parent=okno_rodzic,
-            )
-            return
+        self._blad_konfiguracji = None
+        self.bedy = {k: dict(v) for k, v in DOMYSLNE_BEDY.items()}
 
-        if not sciezka_reapera:
-            messagebox.showinfo(
-                "Zapisano projekt REAPER",
-                f"Wygenerowano pliki projektu (.rpp): {len(sciezki_rpp)}\n"
-                f"Lokalizacja: {folder_wy}",
-                parent=okno_rodzic,
-            )
-            otworz_folder(folder_wy)
-            return
+        self.seg_std_zrodlo.setCurrentItem("folder")
+        self.edit_std_folder.setText(DOMYSLNY_FOLDER_WEJSCIOWY)
+        self.wyczysc_pliki_standard()
+        self._ustaw_folder_wyjsciowy(DOMYSLNY_FOLDER_WYJSCIOWY)
+        self.seg_std_bed.setCurrentItem("zapisany")
+        self.edit_std_custom_bed.clear()
+        self.edit_std_custom_sufiks.setText("_CUSTOM")
+        self.edit_std_brak_sufiks.setText(DOMYSLNY_SUFIKS_BRAK_BEDA)
 
-        try:
-            subprocess.Popen([sciezka_reapera, *sciezki_rpp])
-        except Exception as e:
-            messagebox.showerror(
-                "Błąd uruchamiania REAPER",
-                f"Wygenerowano plik projektu (.rpp), ale nie udało się uruchomić programu REAPER:\n{e}",
-                parent=okno_rodzic,
-            )
+        self._ustaw_prog(DOMYSLNY_PROG)
+        self._ustaw_side(DOMYSLNY_SIDE)
+        self._ustaw_scalanie(DOMYSLNE_SCALANIE_PRZERW)
+        self.picker_daty.reset()
 
-    def pokaz_okno_zakonczenia(
-        self, folder_wy, zapisane_pliki, podsumowanie=None, projekty_reaper=None
-    ):
-        okno = tk.Toplevel(self.root)
-        okno.withdraw()
-        okno.title("Analiza zakończona")
-        okno.resizable(False, False)
-        okno.transient(self.root)
+        self.kolejka.clear()
+        self.wyczysc_pliki_kolejki()
+        self.seg_kol_bed.setCurrentItem("zapisany")
+        self.edit_kol_custom_bed.clear()
+        self.edit_kol_custom_sufiks.clear()
+        self.edit_kol_brak_sufiks.setText(DOMYSLNY_SUFIKS_BRAK_BEDA)
+        self.odswiez_tabele_kolejki()
 
-        liczba = len(zapisane_pliki)
-        naglowek = podsumowanie or "Zakończono przetwarzanie nagrania."
-        tekst = f"{naglowek}\nZapisano plików: {liczba}"
-        ttk.Label(okno, text=tekst, justify="center").pack(pady=(20, 20), padx=15)
-
-        ramka_przyciski = ttk.Frame(okno)
-        ramka_przyciski.pack(pady=(0, 15))
-
-        ttk.Button(okno, text="Ok", command=okno.destroy, width=12).pack(
-            in_=ramka_przyciski, side="left", padx=5
-        )
-        ttk.Button(
-            okno,
-            text="Odsłuchaj",
-            command=lambda: otworz_folder(folder_wy),
-            width=12,
-        ).pack(in_=ramka_przyciski, side="left", padx=5)
-        ttk.Button(
-            okno,
-            text="Popraw w Reaper",
-            command=lambda: self.otworz_w_reaperze(projekty_reaper or [], folder_wy, okno),
-            width=16,
-        ).pack(in_=ramka_przyciski, side="left", padx=5)
-
-        self.wycentruj_okno(okno, 450, 160)
-        okno.deiconify()
-        okno.grab_set()
-        okno.focus_force()
-
-    def zakoncz_prace(
-        self,
-        folder_wy=None,
-        zapisane_pliki=None,
-        blad_komunikat=None,
-        podsumowanie=None,
-        projekty_reaper=None,
-    ):
-        def _odblokuj():
-            self.przetwarzanie_aktywne = False
-            self._ustaw_stan_interfejsu(False)
-            if blad_komunikat:
-                messagebox.showerror("Błąd", blad_komunikat, parent=self.root)
-            elif folder_wy is not None:
-                self.pokaz_okno_zakonczenia(
-                    folder_wy,
-                    zapisane_pliki or [],
-                    podsumowanie=podsumowanie,
-                    projekty_reaper=projekty_reaper or [],
-                )
-
-        self.root.after(0, _odblokuj)
+        self.odswiez_liste_bedow(zaznacz_nazwe=DOMYSLNY_BED)
+        self._odswiez_licznik_folderu_standard()
+        self._pokaz_sukces("Zresetowano", "Przywrócono ustawienia fabryczne programu.")
 
     # --- Walidacja i uruchamianie analizy ---
 
-    def _odczytaj_prog(self):
-        try:
-            prog = float(self.prog_var.get())
-        except (tk.TclError, ValueError):
-            messagebox.showwarning(
-                "Niepoprawny próg",
-                "Podaj poprawną wartość liczbową progu podobieństwa (np. 0.35).",
-                parent=self.root,
-            )
-            return None
-
-        if not (0.0 <= prog <= 1.0):
-            messagebox.showwarning(
-                "Niepoprawny próg",
-                "Próg podobieństwa musi mieścić się w przedziale od 0.00 do 1.00.",
-                parent=self.root,
-            )
-            return None
-
-        return prog
-
     def _pobierz_beda_standard(self):
-        bed = self.wybrany_bed.get()
+        typ = self.seg_std_bed.currentRouteKey()
 
-        if bed == "Brak":
-            sufiks = self.brak_beda_sufiks.get().strip()
+        if typ == "brak":
+            sufiks = self.edit_std_brak_sufiks.text().strip()
             poprawny, blad = waliduj_sufiks(sufiks)
             if not poprawny:
-                messagebox.showwarning("Niepoprawny sufiks", blad, parent=self.root)
+                self._pokaz_ostrzezenie("Niepoprawny sufiks", blad)
                 return None
             return None, sufiks
 
-        if bed == "Custom":
-            sciezka_bedu = self.custom_bed_sciezka.get().strip()
-            sufiks = self.custom_bed_sufiks.get().strip()
-            if not sciezka_bedu or not os.path.isfile(sciezka_bedu):
-                messagebox.showwarning(
-                    "Brak pliku beda",
-                    "Wybierz poprawny plik audio dla jednorazowego customowego beda.",
-                    parent=self.root,
+        if typ == "custom":
+            sciezka = self.edit_std_custom_bed.text().strip()
+            sufiks = self.edit_std_custom_sufiks.text().strip()
+            if not sciezka or not os.path.isfile(sciezka):
+                self._pokaz_ostrzezenie(
+                    "Brak pliku beda", "Wybierz poprawny plik audio dla jednorazowego customowego beda."
                 )
                 return None
             poprawny, blad = waliduj_sufiks(sufiks)
             if not poprawny:
-                messagebox.showwarning("Niepoprawny sufiks", blad, parent=self.root)
+                self._pokaz_ostrzezenie("Niepoprawny sufiks", blad)
                 return None
-            return sciezka_bedu, sufiks
+            return sciezka, sufiks
 
-        if bed not in self.bedy:
-            messagebox.showwarning("Brak beda", "Wybierz poprawny zapisany bed.", parent=self.root)
+        nazwa = self.combo_std_bed.currentText()
+        if nazwa not in self.bedy:
+            self._pokaz_ostrzezenie("Brak beda", "Wybierz poprawny zapisany bed.")
             return None
 
-        info = self.bedy[bed]
-        sciezka_bedu = self.sciezka_zapisanego_beda(bed)
-        if not os.path.isfile(sciezka_bedu):
-            messagebox.showerror(
-                "Brak pliku beda",
-                f"Nie znaleziono pliku:\n{sciezka_bedu}",
-                parent=self.root,
-            )
+        sciezka = sciezka_zapisanego_beda(self.bedy, nazwa)
+        if not os.path.isfile(sciezka):
+            self._pokaz_blad_okno("Brak pliku beda", f"Nie znaleziono pliku:\n{sciezka}")
             return None
-        return sciezka_bedu, info["sufiks"]
+        return sciezka, self.bedy[nazwa]["sufiks"]
 
-    def uruchom_akcje_glowna(self):
-        aktywna = self.notebook.index(self.notebook.select())
-        if aktywna == 0:
-            self.uruchom_analize()
-        else:
-            self.uruchom_kolejke()
-
-    def uruchom_analize(self):
+    def uruchom_analize_standard(self):
         if self.przetwarzanie_aktywne:
             return
 
-        prog = self._odczytaj_prog()
-        if prog is None:
-            return
-
-        tryb_zrodla = self.standard_tryb_zrodla.get()
-        folder_we = self.folder_wejsciowy.get().strip()
-        folder_wy = self.folder_wyjsciowy.get().strip()
+        tryb_zrodla = self.seg_std_zrodlo.currentRouteKey()
+        folder_we = self.edit_std_folder.text().strip()
+        folder_wy = self._folder_wyjsciowy
         wybrane_pliki = None
 
         if tryb_zrodla == "folder":
             if not folder_we or not os.path.isdir(folder_we):
-                messagebox.showwarning(
-                    "Brak folderu", "Wybierz poprawny folder z nagraniami.", parent=self.root
-                )
+                self._pokaz_ostrzezenie("Brak folderu", "Wybierz poprawny folder z nagraniami.")
                 return
         else:
             wybrane_pliki = list(self.standard_wybrane_pliki)
             if not wybrane_pliki:
-                messagebox.showwarning(
-                    "Brak plików", "Wybierz pliki audio do analizy.", parent=self.root
-                )
+                self._pokaz_ostrzezenie("Brak plików", "Wybierz pliki audio lub archiwa ZIP do analizy.")
                 return
             for sciezka in wybrane_pliki:
                 if not os.path.isfile(sciezka):
-                    messagebox.showwarning(
-                        "Niepoprawny plik", f"Nie znaleziono pliku:\n{sciezka}", parent=self.root
-                    )
+                    self._pokaz_ostrzezenie("Niepoprawny plik", f"Nie znaleziono pliku:\n{sciezka}")
                     return
             wybrane_pliki = sorted(wybrane_pliki, key=lambda p: os.path.basename(p))
 
         if not folder_wy:
-            messagebox.showwarning(
-                "Brak folderu", "Wybierz poprawny folder wyjściowy.", parent=self.root
-            )
+            self._pokaz_ostrzezenie("Brak folderu", "Wybierz poprawny folder wyjściowy.")
             return
 
         wynik_beda = self._pobierz_beda_standard()
@@ -2161,71 +1792,49 @@ class AplikacjaAudio:
             return
         sciezka_bedu, sufiks = wynik_beda
 
-        uzyj_side = self.side_var.get()
-        scalaj_przerwy = self.scalaj_przerwy_var.get()
-
-        self.przetwarzanie_aktywne = True
-        self._ustaw_stan_interfejsu(True)
-        self.ustaw_postep(0, 100)
-
-        watek = threading.Thread(
-            target=self.proces_analizy,
-            args=(
-                folder_we,
-                folder_wy,
-                sciezka_bedu,
-                sufiks,
-                prog,
-                uzyj_side,
-                scalaj_przerwy,
-                wybrane_pliki,
-            ),
-            daemon=True,
-        )
-        watek.start()
+        parametry = {
+            "folder_we": folder_we,
+            "folder_wy": folder_wy,
+            "sciezka_bedu": sciezka_bedu,
+            "sufiks": sufiks,
+            "prog": self._prog,
+            "uzyj_side": self._uzyj_side,
+            "scalaj_przerwy": self._scalaj_przerwy,
+            "wybrane_pliki": wybrane_pliki,
+            "niestandardowa_data": self.picker_daty.pobierz_date_str(),
+        }
+        self._startuj_watek("standard", parametry)
 
     def uruchom_kolejke(self):
         if self.przetwarzanie_aktywne:
             return
 
-        prog = self._odczytaj_prog()
-        if prog is None:
-            return
-
         if not self.kolejka:
-            messagebox.showwarning(
-                "Pusta kolejka",
-                "Kolejka jest pusta. Dodaj najpierw przynajmniej jedną pozycję.",
-                parent=self.root,
-            )
+            self._pokaz_ostrzezenie("Pusta kolejka", "Dodaj najpierw przynajmniej jedną pozycję.")
             return
 
-        folder_wy = self.folder_wyjsciowy.get().strip()
+        folder_wy = self._folder_wyjsciowy
         if not folder_wy:
-            messagebox.showwarning(
-                "Brak folderu", "Wybierz poprawny folder wyjściowy.", parent=self.root
-            )
+            self._pokaz_ostrzezenie("Brak folderu", "Wybierz poprawny folder wyjściowy.")
             return
 
         for idx, poz in enumerate(self.kolejka, start=1):
             if poz["sciezka_bedu"] is not None and not os.path.isfile(poz["sciezka_bedu"]):
-                messagebox.showerror(
+                self._pokaz_blad_okno(
                     "Brak pliku beda",
                     f"Pozycja #{idx}: nie znaleziono pliku beda:\n{poz['sciezka_bedu']}",
-                    parent=self.root,
                 )
                 return
             for sciezka_pliku in poz["pliki"]:
                 if not os.path.isfile(sciezka_pliku):
-                    messagebox.showerror(
+                    self._pokaz_blad_okno(
                         "Brak pliku audio",
                         f"Pozycja #{idx}: nie znaleziono pliku:\n{sciezka_pliku}",
-                        parent=self.root,
                     )
                     return
 
         for idx in range(len(self.kolejka)):
-            self.ustaw_status_pozycji_kolejki(idx, "Oczekuje")
+            self._aktualizuj_status_pozycji_kolejki(idx, "Oczekuje")
 
         kopia_kolejki = [
             {
@@ -2236,436 +1845,294 @@ class AplikacjaAudio:
             }
             for poz in self.kolejka
         ]
-        uzyj_side = self.side_var.get()
-        scalaj_przerwy = self.scalaj_przerwy_var.get()
+        parametry = {
+            "pozycje": kopia_kolejki,
+            "folder_wy": folder_wy,
+            "prog": self._prog,
+            "uzyj_side": self._uzyj_side,
+            "scalaj_przerwy": self._scalaj_przerwy,
+            "niestandardowa_data": self.picker_daty.pobierz_date_str(),
+        }
+        self._startuj_watek("kolejka", parametry)
 
+    def _odswiez_wyglad_przycisku_start(self, aktywne):
+        if aktywne:
+            self.btn_przerwij.setEnabled(True)
+            self.btn_przerwij.setText("Przerwij analizę")
+            self.stos_start.setCurrentWidget(self.btn_przerwij)
+        else:
+            self.btn_start.setEnabled(True)
+            self.btn_start.setText(
+                "Przetwórz kolejkę" if self.sw_tryb_kolejki.isChecked() else "Rozpocznij analizę"
+            )
+            self.stos_start.setCurrentWidget(self.btn_start)
+
+    def _otworz_dymek_postepu(self, tryb):
+        if self.dymek_postepu is not None:
+            try:
+                self.dymek_postepu.close()
+            except RuntimeError:
+                pass
+            self.dymek_postepu = None
+
+        tytul = "Przetwarzanie kolejki..." if tryb == "kolejka" else "Analizowanie nagrania..."
+        self.dymek_postepu = DymekPostepuAnalizy(tytul, "Przygotowywanie analizy...", self)
+        self.dymek_postepu.closedSignal.connect(self._wyczysc_referencje_dymka)
+        self.dymek_postepu.show()
+        self.dymek_postepu.raise_()
+
+    def _wyczysc_referencje_dymka(self):
+        self.dymek_postepu = None
+
+    def _startuj_watek(self, tryb, parametry):
         self.przetwarzanie_aktywne = True
-        self._ustaw_stan_interfejsu(True)
-        self.ustaw_postep(0, 100)
+        self._przerywanie_w_toku = False
+        self._ustaw_stan_przetwarzania(True)
+        self._otworz_dymek_postepu(tryb)
 
-        watek = threading.Thread(
-            target=self.proces_kolejki,
-            args=(kopia_kolejki, folder_wy, prog, uzyj_side, scalaj_przerwy),
-            daemon=True,
+        self.watek_roboczy = WatekPrzetwarzania(self.silnik, tryb, parametry, parent=self)
+        self.watek_roboczy.log_signal.connect(self.dopisz_log)
+        self.watek_roboczy.status_signal.connect(self._ustaw_status_roboczy)
+        self.watek_roboczy.status_kolejki_signal.connect(self._aktualizuj_status_pozycji_kolejki)
+        self.watek_roboczy.zakonczono_signal.connect(self._po_zakonczeniu_pracy)
+        self.watek_roboczy.przerwano_signal.connect(self._po_przerwaniu_pracy)
+        self.watek_roboczy.blad_signal.connect(self._po_bledzie_pracy)
+        self.watek_roboczy.start()
+
+    def _ustaw_stan_przetwarzania(self, aktywne):
+        wlaczone = not aktywne
+        self._odswiez_wyglad_przycisku_start(aktywne)
+
+        for widget in (
+            self.sw_tryb_kolejki,
+            self.picker_daty,
+            self.btn_wyczysc_date,
+            self.karta_std_zrodlo,
+            self.karta_kol_form,
+            self.btn_std_folder,
+            self.btn_std_pliki,
+            self.btn_std_wyczysc,
+            self.btn_std_custom_bed,
+            self.karta_ust_wyjscie,
+            self.btn_kol_pliki,
+            self.btn_kol_wyczysc_pliki,
+            self.btn_kol_custom_bed,
+            self.btn_dodaj_do_kolejki,
+            self.btn_kol_gora,
+            self.btn_kol_dol,
+            self.btn_kol_usun,
+            self.btn_kol_wyczysc,
+            self.btn_zapisz_nowego_beda,
+            self.karta_ust_reset,
+        ):
+            widget.setEnabled(wlaczone)
+
+    def _ustaw_status_roboczy(self, tekst):
+        if self.dymek_postepu is not None:
+            try:
+                self.dymek_postepu.ustaw_tresc(tekst)
+            except RuntimeError:
+                self.dymek_postepu = None
+
+    def _po_zakonczeniu_pracy(self, wynik):
+        self.przetwarzanie_aktywne = False
+        self._przerywanie_w_toku = False
+        self._ustaw_stan_przetwarzania(False)
+
+        zapisane = wynik.get("zapisane_pliki", [])
+        if self.dymek_postepu is not None:
+            try:
+                self.dymek_postepu.zakoncz_sukcesem(
+                    "Analiza zakończona",
+                    f"Zapisano: {odmien_pliki(len(zapisane))}",
+                )
+            except RuntimeError:
+                pass
+            self.dymek_postepu = None
+
+        dialog = OknoZakonczeniaDialog(
+            podsumowanie=wynik.get("podsumowanie", "Zakończono przetwarzanie."),
+            folder_wy=wynik["folder_wy"],
+            zapisane_pliki=zapisane,
+            projekty_reaper=wynik.get("projekty_reaper", []),
+            on_otworz_folder=otworz_folder,
+            on_popraw_reaper=self.otworz_w_reaperze,
+            parent=self,
         )
-        watek.start()
+        dialog.exec()
 
-    # --- Rdzeń przetwarzania audio ---
+    def _po_przerwaniu_pracy(self):
+        self.przetwarzanie_aktywne = False
+        self._przerywanie_w_toku = False
+        self._ustaw_stan_przetwarzania(False)
 
-    def _zapewnij_segmenter(self):
-        if self.seg is None:
-            self.loguj("Ładowanie modelu inaSpeechSegmenter...")
-            self.seg = Segmenter(detect_gender=False)
-
-    def _analizuj_plik_bez_beda(self, segmentation, audio, prog, uzyj_side):
-        y_mid, y_side, czy_stereo = sygnaly_mid_side_z_audiosegment(audio, sr=SR)
-        dlugosc_y = len(y_mid)
-        uzyj_stereo = uzyj_side and czy_stereo
-        dopasowane = []
-
-        for label, start, stop in segmentation:
-            if label != "speech" or (stop - start) < MIN_DLUGOSC_BEZ_BEDA_SEK:
-                continue
-
-            start_probka = max(0, int(start * SR))
-            stop_probka = min(dlugosc_y, int(stop * SR))
-            frag_mid = y_mid[start_probka:stop_probka]
-            frag_side = y_side[start_probka:stop_probka] if y_side is not None else None
-
-            pasuje, wynik = ocen_mowe_bez_beda(
-                frag_mid, frag_side, sr=SR, uzyj_side=uzyj_stereo, prog=prog
-            )
-            self.loguj(f"    {start:.1f}s - {stop:.1f}s | mowa: {wynik:.2f} | zapis: {pasuje}")
-            if pasuje:
-                dopasowane.append((start, stop, 0.0))
-
-        return dopasowane
-
-    def _analizuj_plik_z_bedem(self, segmentation, audio, wzorzec_beda, prog, uzyj_side):
-        y_caly = sygnal_z_audiosegment(audio, sr=SR, side=uzyj_side)
-        dlugosc_y = len(y_caly)
-        dlugosc_beda_sek = wzorzec_beda["dlugosc_sek"]
-        dopasowane = []
-
-        for label, start, stop in segmentation:
-            if label != "speech":
-                continue
-
-            dlugosc_frag = stop - start
-            if dlugosc_frag < MIN_DLUGOSC_SEK:
-                continue
-
-            # Krótkie wypowiedzi (0.6-2.0 s) analizujemy w oknie 2.0 s z kontekstem otoczenia
-            if dlugosc_frag < MIN_OKNO_ANALIZY_SEK:
-                srodek = 0.5 * (start + stop)
-                analiza_start = max(0.0, srodek - 0.5 * MIN_OKNO_ANALIZY_SEK)
-                analiza_stop = min(dlugosc_y / SR, analiza_start + MIN_OKNO_ANALIZY_SEK)
-                analiza_start = max(0.0, analiza_stop - MIN_OKNO_ANALIZY_SEK)
-            else:
-                analiza_start = start
-                analiza_stop = stop
-
-            start_probka = max(0, int(analiza_start * SR))
-            stop_probka = min(dlugosc_y, int(analiza_stop * SR))
-            y_frag = y_caly[start_probka:stop_probka]
-
-            pasuje, wynik, poz_beda = czy_gra_podklad(y_frag, wzorzec_beda, sr=SR, prog=prog)
-            if dlugosc_beda_sek > 0 and analiza_start != start:
-                poz_beda = (poz_beda + (start - analiza_start)) % dlugosc_beda_sek
-
-            self.loguj(
-                f"    {start:.1f}s - {stop:.1f}s | podobieństwo: {wynik:.2f} | zapis: {pasuje}"
-            )
-            if pasuje:
-                dopasowane.append((start, stop, poz_beda))
-
-        return dopasowane
-
-    def _dolacz_dopasowane_wycinki(
-        self,
-        polaczona_mowa,
-        wycinki_reaper,
-        zrodlo_info,
-        audio,
-        dopasowane,
-        odstep,
-        scalaj_przerwy,
-        tryb_bez_beda,
-        dlugosc_beda_sek,
-    ):
-        if not dopasowane:
-            return polaczona_mowa
-
-        if scalaj_przerwy:
-            if tryb_bez_beda:
-                przedzialy = scal_fragmenty_bez_beda(dopasowane)
-            else:
-                przedzialy = scal_fragmenty_na_bedzie(dopasowane, dlugosc_beda_sek)
-            if len(przedzialy) < len(dopasowane):
-                self.loguj(
-                    f"    Scalono {len(dopasowane)} fragmentów w {len(przedzialy)} płynnych wejść."
+        if self.dymek_postepu is not None:
+            try:
+                self.dymek_postepu.zakoncz_przerwaniem(
+                    "Analiza przerwana",
+                    "Przetwarzanie zostało przerwane.",
                 )
+            except RuntimeError:
+                pass
+            self.dymek_postepu = None
         else:
-            przedzialy = [(s, e) for s, e, _ in dopasowane]
+            dymek = DymekPostepuAnalizy("Analiza przerwana", "Przetwarzanie zostało przerwane.", self)
+            dymek.show()
+            dymek.raise_()
+            dymek.zakoncz_przerwaniem("Analiza przerwana", "Przetwarzanie zostało przerwane.")
 
-        dlugosc_audio_ms = len(audio)
-        margines_sek = MARGINES_KRAWEDZI_SEK if scalaj_przerwy else 0.0
-        poprz_stop_ms = 0
+    def _po_bledzie_pracy(self, komunikat):
+        self.przetwarzanie_aktywne = False
+        self._przerywanie_w_toku = False
+        self._ustaw_stan_przetwarzania(False)
 
-        for start_s, stop_s in przedzialy:
-            start_ms = max(poprz_stop_ms, int((start_s - margines_sek) * 1000))
-            stop_ms = min(dlugosc_audio_ms, int((stop_s + margines_sek) * 1000))
-            if stop_ms <= start_ms:
-                continue
+        krotki = komunikat.splitlines()[0] if komunikat else "Wystąpił nieoczekiwany błąd."
+        if self.dymek_postepu is not None:
+            try:
+                self.dymek_postepu.zakoncz_przerwaniem("Błąd analizy", krotki)
+            except RuntimeError:
+                pass
+            self.dymek_postepu = None
 
-            wycinek = audio[start_ms:stop_ms]
-            ma_fade = len(wycinek) > 2 * FADE_KRAWEDZI_MS
-            if ma_fade:
-                wycinek = wycinek.fade_in(FADE_KRAWEDZI_MS).fade_out(FADE_KRAWEDZI_MS)
+        self._pokaz_blad_okno("Błąd przetwarzania", komunikat)
 
-            if len(polaczona_mowa) > 0:
-                polaczona_mowa += odstep
-            pozycja_na_osi_sek = len(polaczona_mowa) / 1000.0
-            polaczona_mowa += wycinek
+    # --- Otwieranie projektów REAPER (.rpp) na żądanie ---
 
-            wycinki_reaper.append(
-                {
-                    "pozycja_sek": pozycja_na_osi_sek,
-                    "start_sek": start_ms / 1000.0,
-                    "dlugosc_sek": (stop_ms - start_ms) / 1000.0,
-                    "fade_sek": (FADE_KRAWEDZI_MS / 1000.0) if ma_fade else 0.0,
-                    "sciezka_zrodlowa": zrodlo_info["sciezka"] if zrodlo_info["zip_zrodlo"] is None else None,
-                    "nazwa_zrodla": zrodlo_info["nazwa"],
-                    "zip_zrodlo": zrodlo_info["zip_zrodlo"],
-                    "zip_wpis": zrodlo_info["zip_wpis"],
-                    "sample_rate": audio.frame_rate,
-                }
+    def otworz_w_reaperze(self, projekty_reaper, folder_wy, okno_rodzic=None):
+        rodzic = okno_rodzic or self
+        if not projekty_reaper:
+            self._pokaz_info("Brak plików", "Nie zapisano żadnych plików audio do otwarcia w programie REAPER.")
+            return
+
+        sciezka_reapera = znajdz_reapera()
+        if not sciezka_reapera:
+            zapisz_mimo_to = self._zapytaj_tak_nie(
+                "Nie znaleziono programu REAPER",
+                "Nie wykryto zainstalowanego programu REAPER na tym komputerze.\n"
+                "Czy mimo to wygenerować plik projektu (.rpp) w folderze wynikowym?",
+                tekst_tak="Wygeneruj .rpp",
+                rodzic=rodzic,
             )
-            poprz_stop_ms = stop_ms
-
-        return polaczona_mowa
-
-    def _przetworz_zestaw_plikow(
-        self,
-        pliki_audio,
-        wzorzec_beda,
-        prog,
-        uzyj_side,
-        odstep,
-        scalaj_przerwy=True,
-        po_pliku=None,
-    ):
-        if pliki_audio and isinstance(pliki_audio[0], dict):
-            elementy = list(pliki_audio)
-        elif pliki_audio and isinstance(pliki_audio[0], tuple):
-            elementy = [
-                {
-                    "sciezka": sciezka,
-                    "nazwa": nazwa,
-                    "zip_zrodlo": None,
-                    "zip_wpis": None,
-                }
-                for sciezka, nazwa in pliki_audio
-            ]
-        else:
-            posortowane = sorted(pliki_audio, key=lambda p: os.path.basename(p))
-            elementy = [
-                {
-                    "sciezka": os.path.abspath(p),
-                    "nazwa": os.path.basename(p),
-                    "zip_zrodlo": None,
-                    "zip_wpis": None,
-                }
-                for p in posortowane
-            ]
-
-        czas_modyfikacji = os.path.getmtime(elementy[0]["sciezka"])
-        data_pliku = datetime.fromtimestamp(czas_modyfikacji).strftime("%Y.%m.%d")
-        polaczona_mowa = AudioSegment.empty()
-        wycinki_reaper = []
-        tryb_bez_beda = wzorzec_beda is None
-        dlugosc_beda_sek = 0.0 if tryb_bez_beda else wzorzec_beda["dlugosc_sek"]
-
-        for zrodlo_info in elementy:
-            sciezka_pliku = zrodlo_info["sciezka"]
-            self.loguj(f"  Plik: {zrodlo_info['nazwa']}")
-            segmentation = self.seg(sciezka_pliku)
-            audio = AudioSegment.from_file(sciezka_pliku)
-
-            if tryb_bez_beda:
-                dopasowane = self._analizuj_plik_bez_beda(segmentation, audio, prog, uzyj_side)
-            else:
-                dopasowane = self._analizuj_plik_z_bedem(
-                    segmentation, audio, wzorzec_beda, prog, uzyj_side
-                )
-
-            polaczona_mowa = self._dolacz_dopasowane_wycinki(
-                polaczona_mowa,
-                wycinki_reaper,
-                zrodlo_info,
-                audio,
-                dopasowane,
-                odstep,
-                scalaj_przerwy,
-                tryb_bez_beda,
-                dlugosc_beda_sek,
-            )
-
-            # Zwolnij bufor PCM przed dekodowaniem kolejnego pliku (niższy szczytowy RAM)
-            audio = None
-
-            if po_pliku is not None:
-                po_pliku()
-
-        return polaczona_mowa, data_pliku, wycinki_reaper
-
-    def proces_analizy(
-        self,
-        folder_we,
-        folder_wy,
-        sciezka_bedu,
-        sufiks,
-        prog,
-        uzyj_side,
-        scalaj_przerwy=DOMYSLNE_SCALANIE_PRZERW,
-        wybrane_pliki=None,
-    ):
-        try:
-            os.makedirs(folder_wy, exist_ok=True)
-
-            if wybrane_pliki is not None:
-                pliki_wejsciowe = sorted(wybrane_pliki, key=lambda p: os.path.basename(p))
-                opis_zrodla = f"wybranych plików ({odmien_pliki(len(pliki_wejsciowe))})"
-            else:
-                sciezka_bedu_abs = os.path.abspath(sciezka_bedu) if sciezka_bedu else None
-                pliki_wejsciowe = [
-                    os.path.join(folder_we, f)
-                    for f in sorted(os.listdir(folder_we))
-                    if os.path.isfile(os.path.join(folder_we, f))
-                    and f.lower().endswith(ROZSZERZENIA_WEJSCIOWE)
-                    and os.path.abspath(os.path.join(folder_we, f)) != sciezka_bedu_abs
-                ]
-                opis_zrodla = (
-                    f"folderu: {os.path.basename(folder_we) or folder_we} "
-                    f"({odmien_pliki(len(pliki_wejsciowe))})"
-                )
-
-            if not pliki_wejsciowe:
-                self.loguj("Nie znaleziono żadnych plików audio ani archiwów ZIP do przetworzenia.")
-                self.zakoncz_prace(
-                    blad_komunikat="Brak plików audio lub archiwów ZIP do przetworzenia w wybranym folderze."
-                )
+            if not zapisz_mimo_to:
                 return
 
-            self._zapewnij_segmenter()
-
-            if sciezka_bedu is None:
-                self.loguj(f"Tryb bez beda: wykrywanie mowy mówionej (Side={uzyj_side})...")
-                wzorzec_beda = None
-            else:
-                self.loguj(f"Analizowanie beda: {os.path.basename(sciezka_bedu)} (Side={uzyj_side})...")
-                y_podklad = wyciagnij_sygnal(sciezka_bedu, sr=SR, side=uzyj_side)
-                wzorzec_beda = przygotuj_wzorzec_beda(y_podklad, sr=SR)
-
-            odstep = AudioSegment.silent(duration=ODSTEP_CISZY_MS)
-            zapisane_pliki = []
-            projekty_reaper = []
-            postep = {"wartosc": 0}
-
-            def aktualizuj_postep():
-                postep["wartosc"] += 1
-                self.ustaw_postep(postep["wartosc"])
-
-            self.loguj(f"\nPrzetwarzanie {opis_zrodla}...")
-            with tempfile.TemporaryDirectory(prefix="ekstraktor_zip_") as katalog_tymczasowy:
-                pliki_do_przetworzenia = przygotuj_pliki_do_analizy(
-                    pliki_wejsciowe, katalog_tymczasowy, loguj_fn=self.loguj
-                )
-                self.ustaw_postep(0, len(pliki_do_przetworzenia))
-                polaczona_mowa, data_pliku, wycinki_reaper = self._przetworz_zestaw_plikow(
-                    pliki_do_przetworzenia,
-                    wzorzec_beda,
-                    prog,
-                    uzyj_side,
-                    odstep,
-                    scalaj_przerwy=scalaj_przerwy,
-                    po_pliku=aktualizuj_postep,
-                )
-
-            if len(polaczona_mowa) > 0:
-                nazwa_wyjsciowa = f"{data_pliku}{sufiks}.mp3"
-                sciezka_wyjsciowa = os.path.join(folder_wy, nazwa_wyjsciowa)
-                polaczona_mowa.export(sciezka_wyjsciowa, format="mp3")
-                zapisane_pliki.append(sciezka_wyjsciowa)
-                projekty_reaper.append(
-                    {"sciezka_wyjsciowa": sciezka_wyjsciowa, "wycinki": wycinki_reaper}
-                )
-                self.loguj(f"Zapisano: {sciezka_wyjsciowa}")
-            else:
-                self.loguj("Nie wykryto pasującej mowy w wybranych plikach.")
-
-            self.loguj("\nZakończono przetwarzanie.")
-            self.zakoncz_prace(
-                folder_wy=folder_wy,
-                zapisane_pliki=zapisane_pliki,
-                podsumowanie="Zakończono przetwarzanie nagrania.",
-                projekty_reaper=projekty_reaper,
-            )
-
-        except Exception as e:
-            self.loguj(f"\nBŁĄD: {e}")
-            self.zakoncz_prace(blad_komunikat=f"Wystąpił błąd podczas przetwarzania:\n{e}")
-
-    def proces_kolejki(
-        self, pozycje, folder_wy, prog, uzyj_side, scalaj_przerwy=DOMYSLNE_SCALANIE_PRZERW
-    ):
+        sciezki_rpp = []
         try:
-            os.makedirs(folder_wy, exist_ok=True)
-            self._zapewnij_segmenter()
+            for projekt in projekty_reaper:
+                sciezka_rpp = utworz_projekt_reaper(projekt)
+                sciezki_rpp.append(sciezka_rpp)
+                self.dopisz_log(f"Utworzono projekt REAPER: {sciezka_rpp}")
+        except Exception as e:
+            self._pokaz_blad_okno(
+                "Błąd tworzenia projektu REAPER",
+                f"Nie udało się wygenerować pliku projektu (.rpp):\n{e}",
+                rodzic=rodzic,
+            )
+            return
 
-            liczby_plikow = [policz_pliki_audio_w_zrodle(poz["pliki"]) for poz in pozycje]
-            lacznie_plikow = sum(liczby_plikow)
-            self.ustaw_postep(0, max(lacznie_plikow, 1))
+        if not sciezka_reapera:
+            self._pokaz_sukces(
+                "Zapisano projekt REAPER",
+                f"Wygenerowano pliki .rpp ({len(sciezki_rpp)}) w folderze wynikowym.",
+            )
+            otworz_folder(folder_wy)
+            return
 
-            odstep = AudioSegment.silent(duration=ODSTEP_CISZY_MS)
-            cache_bedow = {}
-            zapisane_pliki = []
-            projekty_reaper = []
-            zajete_sciezki = set()
-            liczba_bledow = 0
-            postep = {"wartosc": 0}
-
-            def aktualizuj_postep():
-                postep["wartosc"] += 1
-                self.ustaw_postep(postep["wartosc"])
-
-            self.loguj(f"\n=== Rozpoczęto przetwarzanie kolejki ({len(pozycje)} poz.) ===")
-
-            for idx, poz in enumerate(pozycje):
-                numer = idx + 1
-                pliki = poz["pliki"]
-                sciezka_bedu = poz["sciezka_bedu"]
-                sufiks = poz["sufiks"]
-
-                self.ustaw_status_pozycji_kolejki(idx, "Przetwarzanie...")
-                self.loguj(
-                    f"\n[{numer}/{len(pozycje)}] Bed: {poz['etykieta_beda']} | "
-                    f"Sufiks: {sufiks or '(brak)'} | Źródła: {len(pliki)}"
-                )
-
-                try:
-                    if sciezka_bedu is None:
-                        self.loguj(f"  Tryb bez beda: wykrywanie mowy mówionej (Side={uzyj_side})...")
-                        wzorzec_beda = None
-                    else:
-                        klucz_bedu = (os.path.abspath(sciezka_bedu), uzyj_side)
-                        if klucz_bedu not in cache_bedow:
-                            self.loguj(
-                                f"  Analizowanie beda: {os.path.basename(sciezka_bedu)} (Side={uzyj_side})..."
-                            )
-                            y_podklad = wyciagnij_sygnal(sciezka_bedu, sr=SR, side=uzyj_side)
-                            cache_bedow[klucz_bedu] = przygotuj_wzorzec_beda(y_podklad, sr=SR)
-                        wzorzec_beda = cache_bedow[klucz_bedu]
-
-                    with tempfile.TemporaryDirectory(prefix="ekstraktor_zip_") as katalog_tymczasowy:
-                        pliki_do_przetworzenia = przygotuj_pliki_do_analizy(
-                            pliki, katalog_tymczasowy, loguj_fn=self.loguj
-                        )
-                        polaczona_mowa, data_pliku, wycinki_reaper = self._przetworz_zestaw_plikow(
-                            pliki_do_przetworzenia,
-                            wzorzec_beda,
-                            prog,
-                            uzyj_side,
-                            odstep,
-                            scalaj_przerwy=scalaj_przerwy,
-                            po_pliku=aktualizuj_postep,
-                        )
-
-                    if len(polaczona_mowa) > 0:
-                        sciezka_wyjsciowa = unikalna_sciezka_wyjsciowa(
-                            folder_wy, data_pliku, sufiks, zajete_sciezki
-                        )
-                        polaczona_mowa.export(sciezka_wyjsciowa, format="mp3")
-                        zajete_sciezki.add(os.path.abspath(sciezka_wyjsciowa))
-                        zapisane_pliki.append(sciezka_wyjsciowa)
-                        projekty_reaper.append(
-                            {"sciezka_wyjsciowa": sciezka_wyjsciowa, "wycinki": wycinki_reaper}
-                        )
-                        self.ustaw_status_pozycji_kolejki(idx, "Zapisano")
-                        self.loguj(f"  Zapisano: {sciezka_wyjsciowa}")
-                    else:
-                        self.ustaw_status_pozycji_kolejki(idx, "Brak mowy")
-                        self.loguj(f"  Nie wykryto pasującej mowy dla pozycji #{numer}.")
-
-                except Exception as blad_poz:
-                    liczba_bledow += 1
-                    self.ustaw_status_pozycji_kolejki(idx, "Błąd")
-                    self.loguj(f"  BŁĄD w pozycji #{numer}: {blad_poz}")
-                    postep["wartosc"] = sum(liczby_plikow[:numer])
-                    self.ustaw_postep(postep["wartosc"])
-
-            self.loguj("\n=== Zakończono przetwarzanie kolejki ===")
-            if liczba_bledow > 0:
-                podsumowanie = (
-                    f"Zakończono przetwarzanie kolejki ({len(pozycje)} poz., błędów: {liczba_bledow})."
-                )
-            else:
-                podsumowanie = f"Zakończono przetwarzanie kolejki ({len(pozycje)} poz.)."
-
-            self.zakoncz_prace(
-                folder_wy=folder_wy,
-                zapisane_pliki=zapisane_pliki,
-                podsumowanie=podsumowanie,
-                projekty_reaper=projekty_reaper,
+        try:
+            subprocess.Popen([sciezka_reapera, *sciezki_rpp])
+            self._pokaz_sukces(
+                "Otwarto w REAPER",
+                f"Wygenerowano i otwarto {odmien_pliki(len(sciezki_rpp))} projektu (.rpp).",
+            )
+        except Exception as e:
+            self._pokaz_blad_okno(
+                "Błąd uruchamiania REAPER",
+                f"Wygenerowano plik projektu (.rpp), ale nie udało się uruchomić programu REAPER:\n{e}",
+                rodzic=rodzic,
             )
 
-        except Exception as e:
-            self.loguj(f"\nBŁĄD: {e}")
-            self.zakoncz_prace(blad_komunikat=f"Wystąpił błąd podczas przetwarzania kolejki:\n{e}")
+    # --- Obsługa przeciągania plików na obszar okna (nakładka wskazująca strefę drop) ---
+
+    def _aktywna_karta_upuszczania(self):
+        if self.przetwarzanie_aktywne:
+            return None
+        if self.stackedWidget.currentWidget() is not self.widok_roboczy:
+            return None
+        aktywny_tryb = self.stacked_tryb.currentWidget()
+        if aktywny_tryb is self.strona_analizy:
+            return self.karta_std_zrodlo
+        if aktywny_tryb is self.strona_kolejki:
+            return self.karta_kol_form
+        return None
+
+    def _anuluj_ukrycie_overlay(self):
+        self._timer_ukryj_overlay.stop()
+
+    def _zaplanuj_ukrycie_overlay(self):
+        self._timer_ukryj_overlay.start(80)
+
+    def _ukryj_wszystkie_overlaye(self):
+        self._timer_ukryj_overlay.stop()
+        if hasattr(self, "karta_std_zrodlo"):
+            self.karta_std_zrodlo.ukryj_overlay()
+        if hasattr(self, "karta_kol_form"):
+            self.karta_kol_form.ukryj_overlay()
+
+    def dragEnterEvent(self, event):
+        karta = self._aktywna_karta_upuszczania()
+        if karta is None:
+            event.ignore()
+            return
+        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(event.mimeData())
+        if pliki or foldery or nieobslugiwane:
+            self._anuluj_ukrycie_overlay()
+            if not karta.overlay.isVisible():
+                karta.pokaz_overlay(podswietlony=False)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        karta = self._aktywna_karta_upuszczania()
+        if karta is not None:
+            self._anuluj_ukrycie_overlay()
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self._zaplanuj_ukrycie_overlay()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        self._ukryj_wszystkie_overlaye()
+        event.ignore()
+
+    def closeEvent(self, event):
+        if self.przetwarzanie_aktywne:
+            zgoda = self._zapytaj_tak_nie(
+                "Analiza w toku",
+                "Przetwarzanie nadal trwa. Zamknięcie programu przerwie zapis plików.\n"
+                "Czy na pewno chcesz zamknąć aplikację?",
+                tekst_tak="Zamknij",
+                tekst_nie="Zostań",
+            )
+            if not zgoda:
+                event.ignore()
+                return
+        event.accept()
+
+
+def main():
+    multiprocessing.freeze_support()
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
+    app = QApplication(sys.argv)
+    okno = OknoGlowne()
+    okno.show()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
-    multiprocessing.freeze_support()
-    root = tk.Tk()
-    app = AplikacjaAudio(root)
-    root.mainloop()
+    main()
