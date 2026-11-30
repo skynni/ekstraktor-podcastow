@@ -415,10 +415,17 @@ class OknoGlowne(FluentWidget):
         self.titleBar.raise_()
 
     def _przy_zmianie_daty_nagrania(self, _qdate):
-        self.btn_wyczysc_date.show()
+        if not self.sw_tryb_kolejki.isChecked():
+            self.btn_wyczysc_date.show()
 
     def _przy_resecie_daty_nagrania(self):
         self.btn_wyczysc_date.hide()
+
+    def _przy_zmianie_daty_form_kolejki(self, _qdate):
+        self.btn_wyczysc_date_kolejki.show()
+
+    def _przy_resecie_daty_form_kolejki(self):
+        self.btn_wyczysc_date_kolejki.hide()
 
     def _uruchom_aktywny_tryb(self):
         if self.sw_tryb_kolejki.isChecked():
@@ -459,6 +466,8 @@ class OknoGlowne(FluentWidget):
                 "Przetwarzaj wiele niezależnych zestawów nagrań z różnymi bedami za jednym razem"
             )
             self.btn_start.setText("Przetwórz kolejkę")
+            self.picker_daty.hide()
+            self.btn_wyczysc_date.hide()
         else:
             self.stacked_tryb.setCurrentWidget(self.strona_analizy)
             self.lbl_tytul_glowny.setText("Analiza nagrania")
@@ -466,6 +475,8 @@ class OknoGlowne(FluentWidget):
                 "Wyodrębnianie wypowiedzi z nagrań radiowych oraz archiwów ZIP"
             )
             self.btn_start.setText("Rozpocznij analizę")
+            self.picker_daty.show()
+            self.btn_wyczysc_date.setVisible(self.picker_daty.pobierz_date_str() is not None)
         self._odswiez_etykiety_trybu(czy_kolejka)
 
     def _odswiez_etykiety_trybu(self, czy_kolejka):
@@ -803,12 +814,26 @@ class OknoGlowne(FluentWidget):
         )
 
         wiersz_dodaj = QHBoxLayout()
-        wiersz_dodaj.addWidget(
-            CaptionLabel(
-                "Pliki w każdej pozycji zostaną połączone względem kolejności nazw.",
-                self.karta_kol_form,
-            )
+        wiersz_dodaj.setSpacing(8)
+        self.picker_daty_kolejki = WyborDatyPicker(self.karta_kol_form, kompaktowy=True)
+        self.picker_daty_kolejki.setMinimumWidth(145)
+        self.picker_daty_kolejki.setFixedHeight(32)
+        self.picker_daty_kolejki.dateChanged.connect(self._przy_zmianie_daty_form_kolejki)
+        self.picker_daty_kolejki.zresetowano.connect(self._przy_resecie_daty_form_kolejki)
+        wiersz_dodaj.addWidget(self.picker_daty_kolejki)
+
+        self.btn_wyczysc_date_kolejki = TransparentToolButton(FluentIcon.CLOSE, self.karta_kol_form)
+        self.btn_wyczysc_date_kolejki.setFixedSize(28, 28)
+        self.btn_wyczysc_date_kolejki.setToolTip("Przywróć automatyczną datę z pliku")
+        self.btn_wyczysc_date_kolejki.clicked.connect(self.picker_daty_kolejki.reset)
+        self.btn_wyczysc_date_kolejki.hide()
+        wiersz_dodaj.addWidget(self.btn_wyczysc_date_kolejki)
+
+        lbl_kol_info = CaptionLabel(
+            "Pliki w pozycji łączą się według kolejności nazw.",
+            self.karta_kol_form,
         )
+        wiersz_dodaj.addWidget(lbl_kol_info)
         wiersz_dodaj.addStretch(1)
         self.btn_dodaj_do_kolejki = PrimaryPushButton(
             FluentIcon.ADD, "Dodaj do kolejki", self.karta_kol_form
@@ -851,12 +876,15 @@ class OknoGlowne(FluentWidget):
         uklad_tab.addLayout(wiersz_tab_bar)
 
         self.tabela_kolejki = TableWidget(karta_tabela)
-        self.tabela_kolejki.setColumnCount(5)
-        self.tabela_kolejki.setHorizontalHeaderLabels(["#", "Pliki audio", "Bed", "Sufiks", "Status"])
+        self.tabela_kolejki.setColumnCount(6)
+        self.tabela_kolejki.setHorizontalHeaderLabels(
+            ["#", "Pliki audio", "Bed", "Sufiks", "Data audycji", "Status"]
+        )
         self.tabela_kolejki.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tabela_kolejki.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.tabela_kolejki.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tabela_kolejki.verticalHeader().hide()
+        self.tabela_kolejki.verticalHeader().setDefaultSectionSize(42)
         self.tabela_kolejki.setBorderVisible(True)
         self.tabela_kolejki.setBorderRadius(8)
 
@@ -866,10 +894,12 @@ class OknoGlowne(FluentWidget):
         naglowek_tab.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         naglowek_tab.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         naglowek_tab.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        self.tabela_kolejki.setColumnWidth(0, 42)
-        self.tabela_kolejki.setColumnWidth(2, 180)
-        self.tabela_kolejki.setColumnWidth(3, 95)
-        self.tabela_kolejki.setColumnWidth(4, 125)
+        naglowek_tab.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.tabela_kolejki.setColumnWidth(0, 38)
+        self.tabela_kolejki.setColumnWidth(2, 145)
+        self.tabela_kolejki.setColumnWidth(3, 85)
+        self.tabela_kolejki.setColumnWidth(4, 186)
+        self.tabela_kolejki.setColumnWidth(5, 112)
 
         uklad_tab.addWidget(self.tabela_kolejki, 1)
         uklad.addWidget(karta_tabela, 1)
@@ -1540,12 +1570,14 @@ class OknoGlowne(FluentWidget):
             return
 
         sciezka_bedu, sufiks, etykieta_beda = wynik_beda
+        niestandardowa_data = self.picker_daty_kolejki.pobierz_date_str()
         self.kolejka.append(
             {
                 "pliki": sorted(wybrane, key=lambda p: os.path.basename(p)),
                 "etykieta_beda": etykieta_beda,
                 "sciezka_bedu": sciezka_bedu,
                 "sufiks": sufiks,
+                "niestandardowa_data": niestandardowa_data,
                 "status": "Oczekuje",
             }
         )
@@ -1553,6 +1585,7 @@ class OknoGlowne(FluentWidget):
 
         self.kolejka_wybrane_pliki = []
         self.edit_kol_pliki.clear()
+        self.picker_daty_kolejki.reset()
         if self.seg_kol_bed.currentRouteKey() == "custom":
             self.edit_kol_custom_bed.clear()
             self.edit_kol_custom_sufiks.clear()
@@ -1571,6 +1604,39 @@ class OknoGlowne(FluentWidget):
         if status == "Przerwano":
             return QColor("#8A8886")
         return None
+
+    def _utworz_komorke_daty_kolejki(self, poz):
+        kontener = QWidget(self.tabela_kolejki)
+        kontener.setStyleSheet("QWidget { background: transparent; }")
+        uklad = QHBoxLayout(kontener)
+        uklad.setContentsMargins(6, 4, 6, 4)
+        uklad.setSpacing(4)
+        uklad.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        picker = WyborDatyPicker(kontener, kompaktowy=True)
+        picker.ustaw_date_str(poz.get("niestandardowa_data"))
+        uklad.addWidget(picker)
+
+        btn_wyczysc = TransparentToolButton(FluentIcon.CLOSE, kontener)
+        btn_wyczysc.setFixedSize(24, 24)
+        btn_wyczysc.setToolTip("Przywróć automatyczną datę z pliku")
+        btn_wyczysc.setVisible(bool(poz.get("niestandardowa_data")))
+        uklad.addWidget(btn_wyczysc)
+
+        def przy_zmianie(_qdate, p=poz, pk=picker, btn=btn_wyczysc):
+            p["niestandardowa_data"] = pk.pobierz_date_str()
+            btn.setVisible(p["niestandardowa_data"] is not None)
+
+        def przy_resecie(p=poz, btn=btn_wyczysc):
+            p["niestandardowa_data"] = None
+            btn.hide()
+
+        picker.dateChanged.connect(przy_zmianie)
+        picker.zresetowano.connect(przy_resecie)
+        btn_wyczysc.clicked.connect(picker.reset)
+
+        kontener.setEnabled(not self.przetwarzanie_aktywne)
+        return kontener
 
     def odswiez_tabele_kolejki(self, zaznacz_indeks=None):
         self.lbl_kol_tytul.setText(f"Kolejka do przetworzenia ({len(self.kolejka)})")
@@ -1601,7 +1667,9 @@ class OknoGlowne(FluentWidget):
             self.tabela_kolejki.setItem(idx, 1, pliki_item)
             self.tabela_kolejki.setItem(idx, 2, bed_item)
             self.tabela_kolejki.setItem(idx, 3, suf_item)
-            self.tabela_kolejki.setItem(idx, 4, stat_item)
+            self.tabela_kolejki.setCellWidget(idx, 4, self._utworz_komorke_daty_kolejki(poz))
+            self.tabela_kolejki.setItem(idx, 5, stat_item)
+            self.tabela_kolejki.setRowHeight(idx, 42)
 
         if zaznacz_indeks is not None and 0 <= zaznacz_indeks < len(self.kolejka):
             self.tabela_kolejki.selectRow(zaznacz_indeks)
@@ -1609,7 +1677,7 @@ class OknoGlowne(FluentWidget):
     def _aktualizuj_status_pozycji_kolejki(self, indeks, status):
         if 0 <= indeks < len(self.kolejka):
             self.kolejka[indeks]["status"] = status
-            item = self.tabela_kolejki.item(indeks, 4)
+            item = self.tabela_kolejki.item(indeks, 5)
             if item is not None:
                 item.setText(status)
                 kolor = self._kolor_statusu(status)
@@ -1711,6 +1779,7 @@ class OknoGlowne(FluentWidget):
 
         self.kolejka.clear()
         self.wyczysc_pliki_kolejki()
+        self.picker_daty_kolejki.reset()
         self.seg_kol_bed.setCurrentItem("zapisany")
         self.edit_kol_custom_bed.clear()
         self.edit_kol_custom_sufiks.clear()
@@ -1842,6 +1911,7 @@ class OknoGlowne(FluentWidget):
                 "etykieta_beda": poz["etykieta_beda"],
                 "sciezka_bedu": poz["sciezka_bedu"],
                 "sufiks": poz["sufiks"],
+                "niestandardowa_data": poz.get("niestandardowa_data"),
             }
             for poz in self.kolejka
         ]
@@ -1851,7 +1921,7 @@ class OknoGlowne(FluentWidget):
             "prog": self._prog,
             "uzyj_side": self._uzyj_side,
             "scalaj_przerwy": self._scalaj_przerwy,
-            "niestandardowa_data": self.picker_daty.pobierz_date_str(),
+            "niestandardowa_data": None,
         }
         self._startuj_watek("kolejka", parametry)
 
@@ -1907,6 +1977,8 @@ class OknoGlowne(FluentWidget):
             self.sw_tryb_kolejki,
             self.picker_daty,
             self.btn_wyczysc_date,
+            self.picker_daty_kolejki,
+            self.btn_wyczysc_date_kolejki,
             self.karta_std_zrodlo,
             self.karta_kol_form,
             self.btn_std_folder,
@@ -1926,6 +1998,11 @@ class OknoGlowne(FluentWidget):
             self.karta_ust_reset,
         ):
             widget.setEnabled(wlaczone)
+
+        for wiersz in range(self.tabela_kolejki.rowCount()):
+            komorka = self.tabela_kolejki.cellWidget(wiersz, 4)
+            if komorka is not None:
+                komorka.setEnabled(wlaczone)
 
     def _ustaw_status_roboczy(self, tekst):
         if self.dymek_postepu is not None:

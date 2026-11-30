@@ -672,24 +672,45 @@ class UstawieniaZaawansowaneCard(CardWidget):
 
 
 class WyborDatyPicker(CalendarPicker):
-    """CalendarPicker z polskim tekstem domyślnym i otwieraniem w górę przy dolnej krawędzi."""
+    """CalendarPicker z polskim tekstem domyślnym i bezpiecznym pozycjonowaniem popupu."""
 
     zresetowano = Signal()
 
-    DOMYSLNY_TEKST = "Ustaw datę w nazwie"
+    DOMYSLNY_TEKST = "Data audycji"
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, kompaktowy=False):
         super().__init__(parent)
         self.setDateFormat("yyyy.MM.dd")
         self.setResetEnabled(True)
         self.setText(self.DOMYSLNY_TEKST)
-        self.setMinimumWidth(195)
-        self.setFixedHeight(38)
+        if kompaktowy:
+            self.setMinimumWidth(140)
+            self.setFixedHeight(30)
+        else:
+            self.setMinimumWidth(155)
+            self.setFixedHeight(38)
         self.setToolTip(
             "Domyślnie data w nazwie pliku wynikowego jest pobierana automatycznie z pliku wejściowego.\n"
-            "Kliknij, aby ręcznie ustawić własną datę."
+            "Kliknij, aby ręcznie ustawić datę audycji."
         )
         self.installEventFilter(ToolTipFilter(self, showDelay=250, position=ToolTipPosition.TOP))
+
+    def ustaw_date_str(self, data_str):
+        """Ustawia datę w formacie YYYY.MM.DD (lub resetuje dla None) bez emitowania sygnałów."""
+        if data_str:
+            qdate = QDate.fromString(str(data_str), "yyyy.MM.dd")
+            if qdate.isValid():
+                self._date = qdate
+                self.setText(qdate.toString(self.dateFormat))
+                self.setProperty("hasDate", True)
+                self.setStyle(QApplication.style())
+                self.update()
+                return
+        self._date = QDate()
+        self.setText(self.DOMYSLNY_TEKST)
+        self.setProperty("hasDate", False)
+        self.setStyle(QApplication.style())
+        self.update()
 
     def reset(self):
         self._date = QDate()
@@ -722,6 +743,12 @@ class WyborDatyPicker(CalendarPicker):
             pozycja = self.mapToGlobal(QPoint(x, -rozmiar.height() - 6))
         else:
             pozycja = global_dol
+
+        if ekran:
+            obszar = ekran.availableGeometry()
+            px = max(obszar.left() + 8, min(pozycja.x(), obszar.right() - rozmiar.width() - 8))
+            py = max(obszar.top() + 8, min(pozycja.y(), obszar.bottom() - rozmiar.height() - 8))
+            pozycja = QPoint(px, py)
 
         view.exec(pozycja)
 

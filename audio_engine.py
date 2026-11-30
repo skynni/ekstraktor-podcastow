@@ -1310,9 +1310,11 @@ class SilnikAudio:
 
             status_poz(idx, "Przetwarzanie...")
             status(f"Kolejka [{numer}/{len(pozycje)}]: {poz['etykieta_beda']}")
+            data_poz = poz.get("niestandardowa_data") or niestandardowa_data
+            info_daty = f" | Data: {data_poz}" if data_poz else ""
             loguj(
                 f"\n[{numer}/{len(pozycje)}] Bed: {poz['etykieta_beda']} | "
-                f"Sufiks: {sufiks or '(brak)'} | Źródła: {len(pliki)}"
+                f"Sufiks: {sufiks or '(brak)'}{info_daty} | Źródła: {len(pliki)}"
             )
 
             try:
@@ -1351,7 +1353,7 @@ class SilnikAudio:
                 self._sprawdz_przerwanie(czy_przerwano_fn)
                 if len(polaczona_mowa) > 0:
                     status(f"[{numer}/{len(pozycje)}] Eksportowanie MP3...")
-                    data_do_nazwy = niestandardowa_data or data_pliku
+                    data_do_nazwy = poz.get("niestandardowa_data") or niestandardowa_data or data_pliku
                     sciezka_wyjsciowa = unikalna_sciezka_wyjsciowa(
                         folder_wy, data_do_nazwy, sufiks, zajete_sciezki
                     )
