@@ -25,6 +25,7 @@ from qfluentwidgets import (
     PlainTextEdit,
     PrimaryPushButton,
     PushButton,
+    SegmentedWidget,
     StateToolTip,
     StrongBodyLabel,
     SubtitleLabel,
@@ -35,6 +36,7 @@ from qfluentwidgets import (
     TransparentToolButton,
     isDarkTheme,
 )
+from qfluentwidgets.common.color import autoFallbackThemeColor
 from qfluentwidgets.components.date_time.calendar_view import CalendarView
 
 from audio_engine import (
@@ -669,6 +671,37 @@ class UstawieniaZaawansowaneCard(CardWidget):
 
     def przelacz(self):
         self.ustaw_rozwiniete(not self._rozwiniete)
+
+
+class PrzelacznikSegmentowy(SegmentedWidget):
+    """SegmentedWidget z szerszym, wyraźnym niebieskim podkreśleniem aktywnej opcji."""
+
+    def paintEvent(self, e):
+        QWidget.paintEvent(self, e)
+
+        item = self.currentItem()
+        if not item:
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHints(QPainter.RenderHint.Antialiasing)
+
+        if isDarkTheme():
+            painter.setPen(QColor(255, 255, 255, 14))
+            painter.setBrush(QColor(255, 255, 255, 15))
+        else:
+            painter.setPen(QColor(0, 0, 0, 19))
+            painter.setBrush(QColor(255, 255, 255, 179))
+
+        rect = item.rect().adjusted(1, 1, -1, -1).translated(int(self.slideAni.value()), 0)
+        painter.drawRoundedRect(rect, 5, 5)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(autoFallbackThemeColor(self.lightIndicatorColor, self.darkIndicatorColor))
+
+        szer = max(48, min(item.width() - 24, int(item.width() * 0.55)))
+        x = int(item.width() / 2 - szer / 2 + self.slideAni.value())
+        painter.drawRoundedRect(QRectF(x, self.height() - 3.5, szer, 3), 1.5, 1.5)
 
 
 class WyborDatyPicker(CalendarPicker):

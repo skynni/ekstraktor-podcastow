@@ -33,7 +33,6 @@ from qfluentwidgets import (
     PushButton,
     PushSettingCard,
     ScrollArea,
-    SegmentedWidget,
     SettingCard,
     SettingCardGroup,
     StrongBodyLabel,
@@ -83,6 +82,7 @@ from ui_widgets import (
     KartaZUpuszczaniem,
     OknoParametrowDialog,
     OknoZakonczeniaDialog,
+    PrzelacznikSegmentowy,
     UstawieniaZaawansowaneCard,
     WatekPrzetwarzania,
     WyborDatyPicker,
@@ -554,7 +554,7 @@ class OknoGlowne(FluentWidget):
         wiersz_nagl_zrodlo.addWidget(self.lbl_std_licznik)
         uklad_zrodlo.addLayout(wiersz_nagl_zrodlo)
 
-        self.seg_std_zrodlo = SegmentedWidget(self.karta_std_zrodlo)
+        self.seg_std_zrodlo = PrzelacznikSegmentowy(self.karta_std_zrodlo)
         self.seg_std_zrodlo.addItem("folder", "Folder z nagraniami")
         self.seg_std_zrodlo.addItem("pliki", "Wybrane pliki / ZIP")
         self.seg_std_zrodlo.setCurrentItem("folder")
@@ -633,7 +633,7 @@ class OknoGlowne(FluentWidget):
 
         uklad_bed.addWidget(StrongBodyLabel("Wybór beda", karta_bed))
 
-        self.seg_std_bed = SegmentedWidget(karta_bed)
+        self.seg_std_bed = PrzelacznikSegmentowy(karta_bed)
         self.seg_std_bed.addItem("zapisany", "Zapisany bed")
         self.seg_std_bed.addItem("custom", "Jednorazowy custom")
         self.seg_std_bed.addItem("brak", "Brak beda")
@@ -749,7 +749,7 @@ class OknoGlowne(FluentWidget):
         wiersz_kol_pliki.addWidget(self.btn_kol_wyczysc_pliki)
         uklad_form.addLayout(wiersz_kol_pliki)
 
-        self.seg_kol_bed = SegmentedWidget(self.karta_kol_form)
+        self.seg_kol_bed = PrzelacznikSegmentowy(self.karta_kol_form)
         self.seg_kol_bed.addItem("zapisany", "Zapisany bed")
         self.seg_kol_bed.addItem("custom", "Customowy bed")
         self.seg_kol_bed.addItem("brak", "Brak beda (sama mowa)")
