@@ -459,6 +459,35 @@ def waliduj_skrot(klucz_akcji, sekwencja, aktualne_skroty):
     return True, None
 
 
+def _wczytaj_zapisane_skroty(zapisane_skroty):
+    """Wczytuje i waliduje skróty z JSON-a, uzupełniając brakujące domyślnymi bez kolizji."""
+    wynik = {}
+    uzyte = set()
+    for klucz in DOMYSLNE_SKROTY:
+        wart = zapisane_skroty.get(klucz)
+        if not isinstance(wart, str):
+            continue
+        kandydat = normalizuj_skrot(wart)
+        if not kandydat:
+            wynik[klucz] = ""
+            continue
+        poprawny, _ = waliduj_skrot(klucz, kandydat, wynik)
+        if poprawny and kandydat not in uzyte:
+            wynik[klucz] = kandydat
+            uzyte.add(kandydat)
+
+    for klucz, dom in DOMYSLNE_SKROTY.items():
+        if klucz in wynik:
+            continue
+        dom_norm = normalizuj_skrot(dom)
+        if dom_norm and dom_norm not in uzyte:
+            wynik[klucz] = dom_norm
+            uzyte.add(dom_norm)
+        else:
+            wynik[klucz] = ""
+    return wynik
+
+
 def wczytaj_ustawienia_ui():
     domyslne = {
         "motyw": "auto",
@@ -496,28 +525,7 @@ def wczytaj_ustawienia_ui():
             domyslne["scalaj_przerwy"] = dane["scalaj_przerwy"]
         zapisane_skroty = dane.get("skroty")
         if isinstance(zapisane_skroty, dict):
-            wynik_skrotow = {}
-            uzyte = set()
-            # Najpierw wczytaj jawnie zapisane wartości, a brakujące uzupełnij domyślnymi bez kolizji
-            for klucz in DOMYSLNE_SKROTY:
-                if klucz in zapisane_skroty and isinstance(zapisane_skroty[klucz], str):
-                    kandydat = normalizuj_skrot(zapisane_skroty[klucz])
-                    if not kandydat:
-                        wynik_skrotow[klucz] = ""
-                        continue
-                    poprawny, _ = waliduj_skrot(klucz, kandydat, wynik_skrotow)
-                    if poprawny and kandydat not in uzyte:
-                        wynik_skrotow[klucz] = kandydat
-                        uzyte.add(kandydat)
-            for klucz, dom in DOMYSLNE_SKROTY.items():
-                if klucz not in wynik_skrotow:
-                    dom_norm = normalizuj_skrot(dom)
-                    if dom_norm and dom_norm not in uzyte:
-                        wynik_skrotow[klucz] = dom_norm
-                        uzyte.add(dom_norm)
-                    else:
-                        wynik_skrotow[klucz] = ""
-            domyslne["skroty"] = wynik_skrotow
+            domyslne["skroty"] = _wczytaj_zapisane_skroty(zapisane_skroty)
     except Exception:
         pass
     return domyslne
@@ -774,11 +782,44 @@ def _znajdz_plik_ffmpeg():
     return shutil.which("ffmpeg") or "ffmpeg"
 
 
+def _zapisz_strumien_pcm_do_ffmpeg(proc, fragmenty_pcm, czy_przerwano_fn=None):
+    """Podaje kolejne bufory PCM do stdin procesu ffmpeg z obsługą przerwania i BrokenPipe."""
+    for porcja in fragmenty_pcm:
+        if czy_przerwano_fn is not None and czy_przerwano_fn():
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            raise AnalizaPrzerwana("Analiza została przerwana przez użytkownika.")
+        if not porcja:
+            continue
+        try:
+            proc.stdin.write(porcja)
+        except BrokenPipeError:
+            break
+
+
+def _posprzataj_proces_ffmpeg(proc, sciezka_wyjsciowa):
+    try:
+        if proc.stdin and not proc.stdin.closed:
+            proc.stdin.close()
+    except OSError:
+        pass
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    if os.path.isfile(sciezka_wyjsciowa):
+        try:
+            os.remove(sciezka_wyjsciowa)
+        except OSError:
+            pass
+
+
 def _eksportuj_pcm_do_mp3(fragmenty_pcm, sr, kanaly, sciezka_wyjsciowa, czy_przerwano_fn=None):
     """Strumieniuje bufory int16 PCM bezpośrednio do ffmpeg (bez tymczasowego WAV i bez deadlocka stderr)."""
-    ffmpeg_bin = _znajdz_plik_ffmpeg()
     polecenie = [
-        ffmpeg_bin,
+        _znajdz_plik_ffmpeg(),
         "-y",
         "-v",
         "error",
@@ -806,19 +847,7 @@ def _eksportuj_pcm_do_mp3(fragmenty_pcm, sr, kanaly, sciezka_wyjsciowa, czy_prze
             stderr=plik_stderr,
         )
         try:
-            for porcja in fragmenty_pcm:
-                if czy_przerwano_fn is not None and czy_przerwano_fn():
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                    raise AnalizaPrzerwana("Analiza została przerwana przez użytkownika.")
-                if porcja:
-                    try:
-                        proc.stdin.write(porcja)
-                    except BrokenPipeError:
-                        break
+            _zapisz_strumien_pcm_do_ffmpeg(proc, fragmenty_pcm, czy_przerwano_fn)
             try:
                 proc.stdin.close()
             except OSError:
@@ -831,19 +860,7 @@ def _eksportuj_pcm_do_mp3(fragmenty_pcm, sr, kanaly, sciezka_wyjsciowa, czy_prze
                     f"Błąd eksportu MP3 (ffmpeg kod {kod}): {blad or 'nieznany błąd'}"
                 )
         except BaseException:
-            try:
-                if proc.stdin and not proc.stdin.closed:
-                    proc.stdin.close()
-            except OSError:
-                pass
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-            if os.path.isfile(sciezka_wyjsciowa):
-                try:
-                    os.remove(sciezka_wyjsciowa)
-                except OSError:
-                    pass
+            _posprzataj_proces_ffmpeg(proc, sciezka_wyjsciowa)
             raise
 
 
@@ -1273,6 +1290,53 @@ def _rozpakuj_paczke_aktualizacji(sciezka_zip, katalog_docelowy, pomin_dane_uzyt
                     shutil.copyfileobj(src, dst)
 
 
+def _pobierz_plik_ze_strumienia(
+    url_zip, sciezka_part, naglowki, rozmiar_oczekiwany, postep, przerwano, timeout
+):
+    """Pobiera archiwum aktualizacji strumieniowo na dysk i zwraca jego sumę SHA-256 (hex)."""
+    sha256 = hashlib.sha256()
+    req = urllib.request.Request(url_zip, headers=naglowki)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        nagl_dl = resp.headers.get("Content-Length")
+        calkowity = int(nagl_dl) if (nagl_dl and nagl_dl.isdigit()) else (rozmiar_oczekiwany or 0)
+        pobrane = 0
+        postep(0, calkowity)
+
+        with open(sciezka_part, "wb") as wyj:
+            while True:
+                if przerwano():
+                    raise AnalizaPrzerwana("Pobieranie aktualizacji zostało przerwane.")
+                porcja = resp.read(65536)
+                if not porcja:
+                    break
+                wyj.write(porcja)
+                sha256.update(porcja)
+                pobrane += len(porcja)
+                postep(pobrane, calkowity)
+
+    if przerwano():
+        raise AnalizaPrzerwana("Pobieranie aktualizacji zostało przerwane.")
+    return sha256.hexdigest().lower()
+
+
+def _zweryfikuj_sha256_z_url(url_sha256, nazwa_zip, obliczony_hash, naglowki):
+    """Pobiera SHA256SUMS.txt i sprawdza zgodność sumy kontrolnej pobranej paczki."""
+    req_sha = urllib.request.Request(url_sha256, headers=naglowki)
+    with urllib.request.urlopen(req_sha, timeout=15.0) as resp_sha:
+        tresc_sha = resp_sha.read().decode("utf-8", errors="replace")
+    oczekiwany_hash = parsuj_sha256sums(tresc_sha, nazwa_zip)
+    if not oczekiwany_hash:
+        raise ValueError(
+            "Nie udało się odczytać poprawnej sumy kontrolnej z pliku SHA256SUMS.txt.\n"
+            "Pobrany plik został usunięty ze względów bezpieczeństwa."
+        )
+    if obliczony_hash != oczekiwany_hash:
+        raise ValueError(
+            "Suma kontrolna SHA-256 pobranego archiwum nie zgadza się z SHA256SUMS.txt.\n"
+            "Pobrany plik został usunięty ze względów bezpieczeństwa."
+        )
+
+
 def pobierz_i_rozpakuj_aktualizacje(
     url_zip,
     nazwa_zip,
@@ -1298,53 +1362,19 @@ def pobierz_i_rozpakuj_aktualizacje(
     katalog_nadrzedny = os.path.dirname(os.path.abspath(katalog_docelowy))
     os.makedirs(katalog_nadrzedny, exist_ok=True)
     sciezka_part = os.path.join(katalog_nadrzedny, "_update_download.zip.part")
-
     naglowki = {"User-Agent": f"Ekstraktor-podcastow/{WERSJA_APLIKACJI}"}
-    sha256 = hashlib.sha256()
     rozpoczeto_rozpakowanie = False
 
     try:
         status("Łączenie z GitHubem...")
-        req = urllib.request.Request(url_zip, headers=naglowki)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            nagl_dl = resp.headers.get("Content-Length")
-            calkowity = int(nagl_dl) if (nagl_dl and nagl_dl.isdigit()) else (rozmiar_oczekiwany or 0)
-            pobrane = 0
-            postep(0, calkowity)
-
-            with open(sciezka_part, "wb") as wyj:
-                while True:
-                    if przerwano():
-                        raise AnalizaPrzerwana("Pobieranie aktualizacji zostało przerwane.")
-                    porcja = resp.read(65536)
-                    if not porcja:
-                        break
-                    wyj.write(porcja)
-                    sha256.update(porcja)
-                    pobrane += len(porcja)
-                    postep(pobrane, calkowity)
-
-        if przerwano():
-            raise AnalizaPrzerwana("Pobieranie aktualizacji zostało przerwane.")
+        obliczony_hash = _pobierz_plik_ze_strumienia(
+            url_zip, sciezka_part, naglowki, rozmiar_oczekiwany, postep, przerwano, timeout
+        )
 
         zweryfikowano_sha = False
         if url_sha256:
             status("Weryfikowanie sumy kontrolnej SHA-256...")
-            req_sha = urllib.request.Request(url_sha256, headers=naglowki)
-            with urllib.request.urlopen(req_sha, timeout=15.0) as resp_sha:
-                tresc_sha = resp_sha.read().decode("utf-8", errors="replace")
-            oczekiwany_hash = parsuj_sha256sums(tresc_sha, nazwa_zip)
-            if not oczekiwany_hash:
-                raise ValueError(
-                    "Nie udało się odczytać poprawnej sumy kontrolnej z pliku SHA256SUMS.txt.\n"
-                    "Pobrany plik został usunięty ze względów bezpieczeństwa."
-                )
-            obliczony_hash = sha256.hexdigest().lower()
-            if obliczony_hash != oczekiwany_hash:
-                raise ValueError(
-                    "Suma kontrolna SHA-256 pobranego archiwum nie zgadza się z SHA256SUMS.txt.\n"
-                    "Pobrany plik został usunięty ze względów bezpieczeństwa."
-                )
+            _zweryfikuj_sha256_z_url(url_sha256, nazwa_zip, obliczony_hash, naglowki)
             zweryfikowano_sha = True
 
         status("Rozpakowywanie nowej wersji...")
@@ -1427,59 +1457,63 @@ def ustal_date_pliku(zrodlo_info):
     return datetime.fromtimestamp(czas_modyfikacji).strftime("%Y.%m.%d"), "mtime"
 
 
-def wykryj_date_z_pliku_bez_rozpakowywania(sciezka):
-    """Szybko wyznacza datę dla podglądu nazwy pliku (także zaglądając do nagłówków ZIP bez wypakowywania)."""
-    if not sciezka or not os.path.isfile(sciezka):
+def _data_modyfikacji_pliku(sciezka, opis_typu):
+    nazwa_bazowa = os.path.basename(sciezka)
+    try:
+        return (
+            datetime.fromtimestamp(os.path.getmtime(sciezka)).strftime("%Y.%m.%d"),
+            f"data modyfikacji {opis_typu} ({nazwa_bazowa})",
+        )
+    except OSError:
         return None, None
 
-    nazwa_bazowa = os.path.basename(sciezka)
-    if sciezka.lower().endswith(".zip"):
-        try:
-            with zipfile.ZipFile(sciezka, "r") as zf:
-                wpisy = sorted(
-                    (info for info in zf.infolist() if _czy_wpis_audio_w_zip(info)),
-                    key=lambda info: info.filename.replace("\\", "/"),
-                )
-            if wpisy:
-                pierwszy = wpisy[0]
-                nazwa_wew = os.path.basename(pierwszy.filename.replace("\\", "/"))
-                z_wew = wykryj_date_z_nazwy(pierwszy.filename)
-                if z_wew:
-                    return z_wew, f"data z nazwy pliku w ZIP ({nazwa_wew})"
-                z_zipa = wykryj_date_z_nazwy(nazwa_bazowa)
-                if z_zipa:
-                    return z_zipa, f"data z nazwy archiwum ({nazwa_bazowa})"
-                try:
-                    return (
-                        datetime(*pierwszy.date_time).strftime("%Y.%m.%d"),
-                        f"data modyfikacji pliku w ZIP ({nazwa_wew})",
-                    )
-                except ValueError:
-                    pass
-        except (zipfile.BadZipFile, OSError):
-            pass
 
+def _wykryj_date_z_archiwum_zip(sciezka, nazwa_bazowa):
+    try:
+        with zipfile.ZipFile(sciezka, "r") as zf:
+            wpisy = sorted(
+                (info for info in zf.infolist() if _czy_wpis_audio_w_zip(info)),
+                key=lambda info: info.filename.replace("\\", "/"),
+            )
+    except (zipfile.BadZipFile, OSError):
+        wpisy = []
+
+    if wpisy:
+        pierwszy = wpisy[0]
+        nazwa_wew = os.path.basename(pierwszy.filename.replace("\\", "/"))
+        z_wew = wykryj_date_z_nazwy(pierwszy.filename)
+        if z_wew:
+            return z_wew, f"data z nazwy pliku w ZIP ({nazwa_wew})"
         z_zipa = wykryj_date_z_nazwy(nazwa_bazowa)
         if z_zipa:
             return z_zipa, f"data z nazwy archiwum ({nazwa_bazowa})"
         try:
             return (
-                datetime.fromtimestamp(os.path.getmtime(sciezka)).strftime("%Y.%m.%d"),
-                f"data modyfikacji archiwum ({nazwa_bazowa})",
+                datetime(*pierwszy.date_time).strftime("%Y.%m.%d"),
+                f"data modyfikacji pliku w ZIP ({nazwa_wew})",
             )
-        except OSError:
-            return None, None
+        except ValueError:
+            pass
+
+    z_zipa = wykryj_date_z_nazwy(nazwa_bazowa)
+    if z_zipa:
+        return z_zipa, f"data z nazwy archiwum ({nazwa_bazowa})"
+    return _data_modyfikacji_pliku(sciezka, "archiwum")
+
+
+def wykryj_date_z_pliku_bez_rozpakowywania(sciezka):
+    """Szybko wyznacza datę audycji dla podglądu nazwy podcastu (bez wypakowywania ZIP)."""
+    if not sciezka or not os.path.isfile(sciezka):
+        return None, None
+
+    nazwa_bazowa = os.path.basename(sciezka)
+    if sciezka.lower().endswith(".zip"):
+        return _wykryj_date_z_archiwum_zip(sciezka, nazwa_bazowa)
 
     z_nazwy = wykryj_date_z_nazwy(nazwa_bazowa)
     if z_nazwy:
         return z_nazwy, f"data z nazwy pliku ({nazwa_bazowa})"
-    try:
-        return (
-            datetime.fromtimestamp(os.path.getmtime(sciezka)).strftime("%Y.%m.%d"),
-            f"data modyfikacji pliku ({nazwa_bazowa})",
-        )
-    except OSError:
-        return None, None
+    return _data_modyfikacji_pliku(sciezka, "pliku")
 
 
 def znajdz_reapera():
@@ -1748,24 +1782,15 @@ def _wypakuj_pojedynczy_wpis_zip(sciezka_zip, nazwa_wpisu, katalog_docelowy, uzy
     return os.path.abspath(cel)
 
 
-def utworz_projekt_reaper(projekt):
-    """Generuje plik projektu REAPER (.rpp) odwołujący się do oryginalnych plików źródłowych."""
-    sciezka_wyjsciowa = projekt["sciezka_wyjsciowa"]
-    wycinki = projekt.get("wycinki") or []
-    if not wycinki:
-        raise ValueError("Brak danych czasowych wycinków do wygenerowania projektu REAPER.")
-
-    sciezka_rpp = os.path.splitext(sciezka_wyjsciowa)[0] + ".rpp"
-    nazwa_projektu = os.path.splitext(os.path.basename(sciezka_wyjsciowa))[0]
-    katalog_mediow_zip = os.path.splitext(sciezka_wyjsciowa)[0] + "_zrodla"
-
+def _rozwiaz_zrodla_wejsc_reaper(wejscia, katalog_mediow_zip):
+    """Rozwiązuje ścieżki oryginalnych nagrań źródłowych (wypakowując wpisy ZIP na żądanie)."""
     cache_zip = {}
     uzyte_nazwy_zip = set()
-    rozwiazane_wycinki = []
+    rozwiazane = []
 
-    for wycinek in wycinki:
-        zip_zrodlo = wycinek.get("zip_zrodlo")
-        zip_wpis = wycinek.get("zip_wpis")
+    for wejscie in wejscia:
+        zip_zrodlo = wejscie.get("zip_zrodlo")
+        zip_wpis = wejscie.get("zip_wpis")
         if zip_zrodlo and zip_wpis:
             klucz = (os.path.abspath(zip_zrodlo), zip_wpis)
             if klucz not in cache_zip:
@@ -1774,20 +1799,20 @@ def utworz_projekt_reaper(projekt):
                 )
             sciezka_media = cache_zip[klucz]
         else:
-            sciezka_media = wycinek.get("sciezka_zrodlowa")
+            sciezka_media = wejscie.get("sciezka_zrodlowa")
             if not sciezka_media or not os.path.isfile(sciezka_media):
                 raise FileNotFoundError(
                     f"Nie znaleziono oryginalnego pliku źródłowego:\n{sciezka_media}"
                 )
             sciezka_media = os.path.abspath(sciezka_media)
 
-        rozwiazane_wycinki.append((wycinek, sciezka_media))
+        rozwiazane.append((wejscie, sciezka_media))
+    return rozwiazane
 
-    sample_rate = wycinki[0].get("sample_rate") or 44100
+
+def _zbuduj_naglowek_projektu_reaper(sciezka_wyjsciowa, nazwa_projektu, sample_rate):
     znaczek_czasu = int(time.time())
-    track_guid = _rpp_guid()
-
-    linie = [
+    return [
         f'<REAPER_PROJECT 0.1 "7.0" {znaczek_czasu}',
         "  RIPPLE 0",
         "  GROUPOVERRIDE 0 0 0",
@@ -1848,83 +1873,101 @@ def utworz_projekt_reaper(projekt):
         "  MASTER_SEL 0",
     ]
 
-    for idx, (wycinek, _sciezka_media) in enumerate(rozwiazane_wycinki, start=1):
-        nazwa_pliku = os.path.basename(wycinek["nazwa_zrodla"].replace("\\", "/"))
-        start_opis = _formatuj_czas_mmss(wycinek["start_sek"])
+
+def _zbuduj_sciezke_projektu_reaper(nazwa_projektu, track_guid):
+    return [
+        f"  <TRACK {track_guid}",
+        f"    NAME {_rpp_cytuj(nazwa_projektu)}",
+        "    PEAKCOL 16576",
+        "    BEAT -1",
+        "    AUTOMODE 0",
+        "    VOLPAN 1 0 -1 -1 1",
+        "    MUTESOLO 0 0 0",
+        "    IPHASE 0",
+        "    PLAYOFFS 0 1",
+        "    ISBUS 0 0",
+        "    BUSCOMP 0 0 0 0 0",
+        "    SHOWINMIX 1 0.6667 0.5 1 0.5 0 0 0",
+        "    FREEMODE 0",
+        "    SEL 1",
+        "    REC 0 0 1 0 0 0 0 0",
+        "    VU 2",
+        "    TRACKHEIGHT 0 0 0 0 0 0 0",
+        "    INQ 0 0 0 0.5 100 0 0 100",
+        "    NCHAN 2",
+        "    FX 1",
+        f"    TRACKID {track_guid}",
+        "    PERF 0",
+        "    MIDIOUT -1",
+        "    MAINSEND 1 0",
+    ]
+
+
+def _zbuduj_item_wejscia_reaper(idx, wejscie, sciezka_media):
+    nazwa_pliku = os.path.basename(wejscie["nazwa_zrodla"].replace("\\", "/"))
+    start_sek = wejscie["start_sek"]
+    dlugosc_sek = wejscie["dlugosc_sek"]
+    stop_sek = start_sek + dlugosc_sek
+    fade_sek = wejscie.get("fade_sek", 0.0)
+    etykieta_itemu = (
+        f"Wejście {idx} - {nazwa_pliku} "
+        f"({_formatuj_czas_mmss(start_sek)} - {_formatuj_czas_mmss(stop_sek)})"
+    )
+    typ_zrodla = _rpp_typ_zrodla(sciezka_media)
+
+    return [
+        "    <ITEM",
+        f"      POSITION {wejscie['pozycja_sek']:.6f}",
+        "      SNAPOFFS 0",
+        f"      LENGTH {dlugosc_sek:.6f}",
+        "      LOOP 0",
+        "      ALLTAKES 0",
+        "      FSEL 0",
+        f"      FADEIN 1 {fade_sek:.6f} 0 1 0 0 0",
+        f"      FADEOUT 1 {fade_sek:.6f} 0 1 0 0 0",
+        "      MUTE 0 0",
+        "      SEL 0",
+        f"      IGUID {_rpp_guid()}",
+        f"      IID {idx}",
+        f"      NAME {_rpp_cytuj(etykieta_itemu)}",
+        "      VOLPAN 1 0 1 -1",
+        f"      SOFFS {start_sek:.6f}",
+        "      PLAYRATE 1 1 0 -1 0 0.0025",
+        "      CHANMODE 0",
+        f"      GUID {_rpp_guid()}",
+        f"      <SOURCE {typ_zrodla}",
+        f"        FILE {_rpp_cytuj(sciezka_media)}",
+        "      >",
+        "    >",
+    ]
+
+
+def utworz_projekt_reaper(projekt):
+    """Generuje plik projektu REAPER (.rpp) odwołujący się do oryginalnych nagrań źródłowych."""
+    sciezka_wyjsciowa = projekt["sciezka_wyjsciowa"]
+    wejscia = projekt.get("wycinki") or []
+    if not wejscia:
+        raise ValueError("Brak danych czasowych wycinków do wygenerowania projektu REAPER.")
+
+    baza_sciezki = os.path.splitext(sciezka_wyjsciowa)[0]
+    sciezka_rpp = baza_sciezki + ".rpp"
+    nazwa_projektu = os.path.basename(baza_sciezki)
+    rozwiazane = _rozwiaz_zrodla_wejsc_reaper(wejscia, baza_sciezki + "_zrodla")
+
+    sample_rate = wejscia[0].get("sample_rate") or 44100
+    linie = _zbuduj_naglowek_projektu_reaper(sciezka_wyjsciowa, nazwa_projektu, sample_rate)
+
+    for idx, (wejscie, _sciezka_media) in enumerate(rozwiazane, start=1):
+        nazwa_pliku = os.path.basename(wejscie["nazwa_zrodla"].replace("\\", "/"))
+        start_opis = _formatuj_czas_mmss(wejscie["start_sek"])
         etykieta_markera = f"Wejście {idx} - {nazwa_pliku} ({start_opis})"
         linie.append(
-            f"  MARKER {idx} {wycinek['pozycja_sek']:.6f} {_rpp_cytuj(etykieta_markera)} 0 0 1 B {_rpp_guid()} 0"
+            f"  MARKER {idx} {wejscie['pozycja_sek']:.6f} {_rpp_cytuj(etykieta_markera)} 0 0 1 B {_rpp_guid()} 0"
         )
 
-    linie.extend(
-        [
-            f"  <TRACK {track_guid}",
-            f"    NAME {_rpp_cytuj(nazwa_projektu)}",
-            "    PEAKCOL 16576",
-            "    BEAT -1",
-            "    AUTOMODE 0",
-            "    VOLPAN 1 0 -1 -1 1",
-            "    MUTESOLO 0 0 0",
-            "    IPHASE 0",
-            "    PLAYOFFS 0 1",
-            "    ISBUS 0 0",
-            "    BUSCOMP 0 0 0 0 0",
-            "    SHOWINMIX 1 0.6667 0.5 1 0.5 0 0 0",
-            "    FREEMODE 0",
-            "    SEL 1",
-            "    REC 0 0 1 0 0 0 0 0",
-            "    VU 2",
-            "    TRACKHEIGHT 0 0 0 0 0 0 0",
-            "    INQ 0 0 0 0.5 100 0 0 100",
-            "    NCHAN 2",
-            "    FX 1",
-            f"    TRACKID {track_guid}",
-            "    PERF 0",
-            "    MIDIOUT -1",
-            "    MAINSEND 1 0",
-        ]
-    )
-
-    for idx, (wycinek, sciezka_media) in enumerate(rozwiazane_wycinki, start=1):
-        nazwa_pliku = os.path.basename(wycinek["nazwa_zrodla"].replace("\\", "/"))
-        start_sek = wycinek["start_sek"]
-        dlugosc_sek = wycinek["dlugosc_sek"]
-        stop_sek = start_sek + dlugosc_sek
-        fade_sek = wycinek.get("fade_sek", 0.0)
-        etykieta_itemu = (
-            f"Wejście {idx} - {nazwa_pliku} "
-            f"({_formatuj_czas_mmss(start_sek)} - {_formatuj_czas_mmss(stop_sek)})"
-        )
-        typ_zrodla = _rpp_typ_zrodla(sciezka_media)
-
-        linie.extend(
-            [
-                "    <ITEM",
-                f"      POSITION {wycinek['pozycja_sek']:.6f}",
-                "      SNAPOFFS 0",
-                f"      LENGTH {dlugosc_sek:.6f}",
-                "      LOOP 0",
-                "      ALLTAKES 0",
-                "      FSEL 0",
-                f"      FADEIN 1 {fade_sek:.6f} 0 1 0 0 0",
-                f"      FADEOUT 1 {fade_sek:.6f} 0 1 0 0 0",
-                "      MUTE 0 0",
-                "      SEL 0",
-                f"      IGUID {_rpp_guid()}",
-                f"      IID {idx}",
-                f"      NAME {_rpp_cytuj(etykieta_itemu)}",
-                "      VOLPAN 1 0 1 -1",
-                f"      SOFFS {start_sek:.6f}",
-                "      PLAYRATE 1 1 0 -1 0 0.0025",
-                "      CHANMODE 0",
-                f"      GUID {_rpp_guid()}",
-                f"      <SOURCE {typ_zrodla}",
-                f"        FILE {_rpp_cytuj(sciezka_media)}",
-                "      >",
-                "    >",
-            ]
-        )
-
+    linie.extend(_zbuduj_sciezke_projektu_reaper(nazwa_projektu, _rpp_guid()))
+    for idx, (wejscie, sciezka_media) in enumerate(rozwiazane, start=1):
+        linie.extend(_zbuduj_item_wejscia_reaper(idx, wejscie, sciezka_media))
     linie.extend(["  >", ">", ""])
 
     with open(sciezka_rpp, "w", encoding="utf-8", newline="\n") as f:
@@ -2008,41 +2051,12 @@ class SilnikAudio:
         self._cache_bedow[klucz] = wzorzec
         return wzorzec
 
-    def _segmentuj_z_cech(self, mspec, loge, difflen, czy_przerwano_fn=None, stride=STRIDE_SEGMENTERA):
-        """Szybka segmentacja AI: widok okien bez kopiowania, skompilowany graf @tf.function i krok 80 ms."""
-        self._sprawdz_przerwanie(czy_przerwano_fn)
-        if mspec is None or loge is None or len(loge) == 0 or not np.any(np.isfinite(loge)):
-            return []
-        vad = getattr(self.seg, "vad", None)
-        if vad is None or getattr(self.seg, "detect_gender", False):
-            return self.seg.segment_feats(mspec, loge, difflen, 0)
-
-        lseg = []
-        for lab, start, stop in _ina_segmenter._binidx2seglist(
-            _ina_segmenter._energy_activity(loge, self.seg.energy_ratio)[::2]
-        ):
-            lseg.append(("noEnergy" if lab == 0 else "energy", start, stop))
-
-        mspec_vad = np.ascontiguousarray(mspec[:, : vad.nmel] if vad.nmel < 24 else mspec)
-        w = 68
-        base_step = 2
-        n_frames, h = mspec_vad.shape
-        if n_frames < w:
-            return []
-        n_raw = ((n_frames - w) // base_step) + 1
-        lpad = w // (2 * base_step)
-        rpad = w // (2 * base_step) - 1 + (n_frames % 2)
-        n_total = lpad + n_raw + rpad
-        if difflen > 0:
-            n_total -= int(difflen / 2)
-
-        raw_view = _ina_segmenter.vaw(mspec_vad, (w, h), step=base_step).reshape(n_raw, w, h)
-        stride = max(1, int(stride))
-
+    @staticmethod
+    def _wybierz_okna_do_oceny_vad(lseg, inlabel, n_total, n_raw, lpad, stride):
         segmenty_info = []
         indeksy_do_oceny = []
         for lab, start, stop in lseg:
-            if lab != vad.inlabel:
+            if lab != inlabel:
                 segmenty_info.append((lab, start, stop, None, 0))
                 continue
             start_c = max(0, min(start, n_total))
@@ -2054,39 +2068,41 @@ class SilnikAudio:
             lok_idx = np.arange(0, dl, stride, dtype=np.int64)
             if lok_idx[-1] != dl - 1:
                 lok_idx = np.append(lok_idx, dl - 1)
-            raw_idx = np.clip((start_c + lok_idx) - lpad, 0, n_raw - 1)
-            indeksy_do_oceny.append(raw_idx)
+            indeksy_do_oceny.append(np.clip((start_c + lok_idx) - lpad, 0, n_raw - 1))
             segmenty_info.append((lab, start, stop, lok_idx, dl))
+        return segmenty_info, indeksy_do_oceny
 
+    def _ocen_okna_vad_paczkami(self, raw_view, indeksy_do_oceny, vad, czy_przerwano_fn):
         liczba_klas = len(vad.outlabels)
-        if indeksy_do_oceny:
-            wszystkie_raw = np.concatenate(indeksy_do_oceny)
-            n_eval = len(wszystkie_raw)
-            rozmiar_paczki = max(64, int(getattr(vad, "batch_size", BATCH_SIZE_SEGMENTERA)))
-            infer_fn = self._pobierz_fn_infer_vad(vad)
-            wyniki_eval = np.empty((n_eval, liczba_klas), dtype=np.float32)
+        if not indeksy_do_oceny:
+            return np.empty((0, liczba_klas), dtype=np.float32)
 
-            for idx in range(0, n_eval, rozmiar_paczki):
-                self._sprawdz_przerwanie(czy_przerwano_fn)
-                p = raw_view[wszystkie_raw[idx : idx + rozmiar_paczki]].astype(
-                    np.float32, copy=True
-                )
-                plaskie = p.reshape(len(p), -1)
-                sr = np.mean(plaskie, axis=1, keepdims=True)
-                odch = np.std(plaskie, axis=1, keepdims=True)
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    plaskie -= sr
-                    plaskie /= odch
-                poprawne = np.all(np.isfinite(plaskie), axis=1)
-                if not np.all(poprawne):
-                    p[~poprawne] = 0.0
-                pred = infer_fn(p[:, :, :, np.newaxis]).numpy()
-                if not np.all(poprawne):
-                    pred[~poprawne] = 0.5
-                wyniki_eval[idx : idx + len(p)] = pred
-        else:
-            wyniki_eval = np.empty((0, liczba_klas), dtype=np.float32)
+        wszystkie_raw = np.concatenate(indeksy_do_oceny)
+        n_eval = len(wszystkie_raw)
+        rozmiar_paczki = max(64, int(getattr(vad, "batch_size", BATCH_SIZE_SEGMENTERA)))
+        infer_fn = self._pobierz_fn_infer_vad(vad)
+        wyniki_eval = np.empty((n_eval, liczba_klas), dtype=np.float32)
 
+        for idx in range(0, n_eval, rozmiar_paczki):
+            self._sprawdz_przerwanie(czy_przerwano_fn)
+            p = raw_view[wszystkie_raw[idx : idx + rozmiar_paczki]].astype(np.float32, copy=True)
+            plaskie = p.reshape(len(p), -1)
+            sr = np.mean(plaskie, axis=1, keepdims=True)
+            odch = np.std(plaskie, axis=1, keepdims=True)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                plaskie -= sr
+                plaskie /= odch
+            poprawne = np.all(np.isfinite(plaskie), axis=1)
+            if not np.all(poprawne):
+                p[~poprawne] = 0.0
+            pred = infer_fn(p[:, :, :, np.newaxis]).numpy()
+            if not np.all(poprawne):
+                pred[~poprawne] = 0.5
+            wyniki_eval[idx : idx + len(p)] = pred
+        return wyniki_eval
+
+    def _dekoduj_viterbi_z_interpolacja(self, segmenty_info, wyniki_eval, vad, stride, czy_przerwano_fn):
+        liczba_klas = len(vad.outlabels)
         macierz_przejsc = _ina_segmenter.diag_trans_exp(vad.viterbi_arg, liczba_klas)
         ret = []
         offset = 0
@@ -2117,8 +2133,45 @@ class SilnikAudio:
                 )
             for lab2, start2, stop2 in _ina_segmenter._binidx2seglist(pred):
                 ret.append((vad.outlabels[int(lab2)], start2 + start, stop2 + start))
-
         return [(lab, start * 0.02, stop * 0.02) for lab, start, stop in ret]
+
+    def _segmentuj_z_cech(self, mspec, loge, difflen, czy_przerwano_fn=None, stride=STRIDE_SEGMENTERA):
+        """Szybka segmentacja AI: widok okien bez kopiowania, skompilowany graf @tf.function i krok 80 ms."""
+        self._sprawdz_przerwanie(czy_przerwano_fn)
+        if mspec is None or loge is None or len(loge) == 0 or not np.any(np.isfinite(loge)):
+            return []
+        vad = getattr(self.seg, "vad", None)
+        if vad is None or getattr(self.seg, "detect_gender", False):
+            return self.seg.segment_feats(mspec, loge, difflen, 0)
+
+        lseg = [
+            ("noEnergy" if lab == 0 else "energy", start, stop)
+            for lab, start, stop in _ina_segmenter._binidx2seglist(
+                _ina_segmenter._energy_activity(loge, self.seg.energy_ratio)[::2]
+            )
+        ]
+
+        mspec_vad = np.ascontiguousarray(mspec[:, : vad.nmel] if vad.nmel < 24 else mspec)
+        w, base_step = 68, 2
+        n_frames, h = mspec_vad.shape
+        if n_frames < w:
+            return []
+        n_raw = ((n_frames - w) // base_step) + 1
+        lpad = w // (2 * base_step)
+        rpad = w // (2 * base_step) - 1 + (n_frames % 2)
+        n_total = lpad + n_raw + rpad - (int(difflen / 2) if difflen > 0 else 0)
+
+        raw_view = _ina_segmenter.vaw(mspec_vad, (w, h), step=base_step).reshape(n_raw, w, h)
+        stride = max(1, int(stride))
+        segmenty_info, indeksy_do_oceny = self._wybierz_okna_do_oceny_vad(
+            lseg, vad.inlabel, n_total, n_raw, lpad, stride
+        )
+        wyniki_eval = self._ocen_okna_vad_paczkami(
+            raw_view, indeksy_do_oceny, vad, czy_przerwano_fn
+        )
+        return self._dekoduj_viterbi_z_interpolacja(
+            segmenty_info, wyniki_eval, vad, stride, czy_przerwano_fn
+        )
 
     @staticmethod
     def _przygotuj_plik_roboczy(zrodlo_info, czy_przerwano_fn=None):
@@ -2284,6 +2337,95 @@ class SilnikAudio:
             )
             poprz_stop_ms = stop_ms
 
+    @staticmethod
+    def _normalizuj_liste_nagran_zrodlowych(pliki_audio):
+        if pliki_audio and isinstance(pliki_audio[0], dict):
+            return list(pliki_audio)
+        if pliki_audio and isinstance(pliki_audio[0], tuple):
+            return [
+                {"sciezka": sciezka, "nazwa": nazwa, "zip_zrodlo": None, "zip_wpis": None}
+                for sciezka, nazwa in pliki_audio
+            ]
+        posortowane = sorted(pliki_audio, key=lambda p: os.path.basename(p))
+        return [
+            {
+                "sciezka": os.path.abspath(p),
+                "nazwa": os.path.basename(p),
+                "zip_zrodlo": None,
+                "zip_wpis": None,
+            }
+            for p in posortowane
+        ]
+
+    def _przetworz_nagranie_zrodlowe(
+        self,
+        idx,
+        liczba_nagran,
+        zrodlo_info,
+        dane_nagrania,
+        wzorzec_beda,
+        prog,
+        uzyj_side,
+        scalaj_przerwy,
+        fragmenty_pcm,
+        stan_wyjscia,
+        wycinki_reaper,
+        loguj,
+        status_fn,
+        po_pliku,
+        czy_przerwano_fn,
+    ):
+        probki_int16, sr_zrodlo, mspec, loge, difflen = dane_nagrania
+        tryb_bez_beda = wzorzec_beda is None
+        dlugosc_beda_sek = 0.0 if tryb_bez_beda else wzorzec_beda["dlugosc_sek"]
+
+        self._sprawdz_przerwanie(czy_przerwano_fn)
+        if status_fn is not None:
+            status_fn(
+                f"Analizowanie ({idx}/{liczba_nagran}): {os.path.basename(zrodlo_info['nazwa'])}"
+            )
+        loguj(f"  Plik: {zrodlo_info['nazwa']}")
+
+        segmentation = self._segmentuj_z_cech(
+            mspec, loge, difflen, czy_przerwano_fn=czy_przerwano_fn
+        )
+        self._sprawdz_przerwanie(czy_przerwano_fn)
+
+        if not any(lab == "speech" for lab, _, _ in segmentation):
+            dopasowane = []
+        elif tryb_bez_beda:
+            dopasowane = self._analizuj_plik_bez_beda(
+                segmentation, probki_int16, sr_zrodlo, prog, uzyj_side, loguj, czy_przerwano_fn
+            )
+        else:
+            dopasowane = self._analizuj_plik_z_bedem(
+                segmentation,
+                probki_int16,
+                sr_zrodlo,
+                wzorzec_beda,
+                prog,
+                uzyj_side,
+                loguj,
+                czy_przerwano_fn,
+            )
+
+        self._sprawdz_przerwanie(czy_przerwano_fn)
+        self._dolacz_dopasowane_wycinki(
+            fragmenty_pcm,
+            stan_wyjscia,
+            wycinki_reaper,
+            zrodlo_info,
+            probki_int16,
+            sr_zrodlo,
+            dopasowane,
+            scalaj_przerwy,
+            tryb_bez_beda,
+            dlugosc_beda_sek,
+            loguj,
+        )
+        if po_pliku is not None:
+            po_pliku()
+
     def przetworz_zestaw_plikow(
         self,
         pliki_audio,
@@ -2297,27 +2439,9 @@ class SilnikAudio:
         czy_przerwano_fn=None,
     ):
         loguj = loguj_fn or (lambda _msg: None)
+        nagrania = self._normalizuj_liste_nagran_zrodlowych(pliki_audio)
 
-        if pliki_audio and isinstance(pliki_audio[0], dict):
-            elementy = list(pliki_audio)
-        elif pliki_audio and isinstance(pliki_audio[0], tuple):
-            elementy = [
-                {"sciezka": sciezka, "nazwa": nazwa, "zip_zrodlo": None, "zip_wpis": None}
-                for sciezka, nazwa in pliki_audio
-            ]
-        else:
-            posortowane = sorted(pliki_audio, key=lambda p: os.path.basename(p))
-            elementy = [
-                {
-                    "sciezka": os.path.abspath(p),
-                    "nazwa": os.path.basename(p),
-                    "zip_zrodlo": None,
-                    "zip_wpis": None,
-                }
-                for p in posortowane
-            ]
-
-        data_pliku, zrodlo_daty = ustal_date_pliku(elementy[0])
+        data_pliku, zrodlo_daty = ustal_date_pliku(nagrania[0])
         if zrodlo_daty in ("nazwa", "zip"):
             loguj(f"  Wykryto datę z nazwy pliku: {data_pliku}")
 
@@ -2330,100 +2454,51 @@ class SilnikAudio:
             "cisza_bytes": b"",
         }
         wycinki_reaper = []
-        tryb_bez_beda = wzorzec_beda is None
-        dlugosc_beda_sek = 0.0 if tryb_bez_beda else wzorzec_beda["dlugosc_sek"]
+        wspolne_args = (
+            wzorzec_beda,
+            prog,
+            uzyj_side,
+            scalaj_przerwy,
+            fragmenty_pcm,
+            stan_wyjscia,
+            wycinki_reaper,
+            loguj,
+            status_fn,
+            po_pliku,
+            czy_przerwano_fn,
+        )
 
-        def _przetworz_dane_pliku(idx, zrodlo_info, probki_int16, sr_zrodlo, mspec, loge, difflen):
-            self._sprawdz_przerwanie(czy_przerwano_fn)
-            if status_fn is not None:
-                status_fn(
-                    f"Analizowanie ({idx}/{len(elementy)}): {os.path.basename(zrodlo_info['nazwa'])}"
-                )
-            loguj(f"  Plik: {zrodlo_info['nazwa']}")
-
-            segmentation = self._segmentuj_z_cech(
-                mspec, loge, difflen, czy_przerwano_fn=czy_przerwano_fn
-            )
-            self._sprawdz_przerwanie(czy_przerwano_fn)
-
-            if any(lab == "speech" for lab, _, _ in segmentation):
-                if tryb_bez_beda:
-                    dopasowane = self._analizuj_plik_bez_beda(
-                        segmentation,
-                        probki_int16,
-                        sr_zrodlo,
-                        prog,
-                        uzyj_side,
-                        loguj,
-                        czy_przerwano_fn=czy_przerwano_fn,
-                    )
-                else:
-                    dopasowane = self._analizuj_plik_z_bedem(
-                        segmentation,
-                        probki_int16,
-                        sr_zrodlo,
-                        wzorzec_beda,
-                        prog,
-                        uzyj_side,
-                        loguj,
-                        czy_przerwano_fn=czy_przerwano_fn,
-                    )
-            else:
-                dopasowane = []
-
-            self._sprawdz_przerwanie(czy_przerwano_fn)
-            self._dolacz_dopasowane_wycinki(
-                fragmenty_pcm,
-                stan_wyjscia,
-                wycinki_reaper,
-                zrodlo_info,
-                probki_int16,
-                sr_zrodlo,
-                dopasowane,
-                scalaj_przerwy,
-                tryb_bez_beda,
-                dlugosc_beda_sek,
-                loguj,
-            )
-
-            if po_pliku is not None:
-                po_pliku()
-
-        if len(elementy) == 1:
-            zrodlo_info = elementy[0]
+        if len(nagrania) == 1:
+            zrodlo_info = nagrania[0]
             if status_fn is not None:
                 status_fn(f"Wczytywanie (1/1): {os.path.basename(zrodlo_info['nazwa'])}")
-            probki_int16, sr_zrodlo, mspec, loge, difflen = self._przygotuj_plik_roboczy(
-                zrodlo_info, czy_przerwano_fn=czy_przerwano_fn
-            )
-            _przetworz_dane_pliku(1, zrodlo_info, probki_int16, sr_zrodlo, mspec, loge, difflen)
-            del probki_int16, mspec, loge
+            dane = self._przygotuj_plik_roboczy(zrodlo_info, czy_przerwano_fn=czy_przerwano_fn)
+            self._przetworz_nagranie_zrodlowe(1, 1, zrodlo_info, dane, *wspolne_args)
+            del dane
         else:
-            # Prefetch kolejnego pliku w tle (dekodowanie + MFCC równolegle z siecią neuronową)
+            # Prefetch kolejnego nagrania źródłowego w tle (dekodowanie + MFCC równolegle z siecią AI)
             pula = ThreadPoolExecutor(max_workers=1)
             przyszlosc = None
             try:
                 if status_fn is not None:
                     status_fn(
-                        f"Wczytywanie (1/{len(elementy)}): {os.path.basename(elementy[0]['nazwa'])}"
+                        f"Wczytywanie (1/{len(nagrania)}): {os.path.basename(nagrania[0]['nazwa'])}"
                     )
                 przyszlosc = pula.submit(
-                    self._przygotuj_plik_roboczy, elementy[0], czy_przerwano_fn
+                    self._przygotuj_plik_roboczy, nagrania[0], czy_przerwano_fn
                 )
-                for idx, zrodlo_info in enumerate(elementy, start=1):
+                for idx, zrodlo_info in enumerate(nagrania, start=1):
                     self._sprawdz_przerwanie(czy_przerwano_fn)
-                    probki_int16, sr_zrodlo, mspec, loge, difflen = przyszlosc.result()
+                    dane = przyszlosc.result()
                     przyszlosc = None
-
-                    if idx < len(elementy):
+                    if idx < len(nagrania):
                         przyszlosc = pula.submit(
-                            self._przygotuj_plik_roboczy, elementy[idx], czy_przerwano_fn
+                            self._przygotuj_plik_roboczy, nagrania[idx], czy_przerwano_fn
                         )
-
-                    _przetworz_dane_pliku(
-                        idx, zrodlo_info, probki_int16, sr_zrodlo, mspec, loge, difflen
+                    self._przetworz_nagranie_zrodlowe(
+                        idx, len(nagrania), zrodlo_info, dane, *wspolne_args
                     )
-                    del probki_int16, mspec, loge
+                    del dane
             finally:
                 if przyszlosc is not None:
                     przyszlosc.cancel()
@@ -2550,6 +2625,82 @@ class SilnikAudio:
             "podsumowanie": "Zakończono przetwarzanie nagrania.",
         }
 
+    def _przetworz_pozycje_kolejki(
+        self,
+        idx,
+        liczba_pozycji,
+        poz,
+        folder_wy,
+        prog,
+        uzyj_side,
+        scalaj_przerwy,
+        niestandardowa_data,
+        zajete_sciezki,
+        zapisane_pliki,
+        projekty_reaper,
+        loguj,
+        status,
+        status_poz,
+        aktualizuj_postep,
+        czy_przerwano_fn,
+    ):
+        numer = idx + 1
+        pliki = poz["pliki"]
+        sciezka_bedu = poz["sciezka_bedu"]
+        sufiks = poz["sufiks"]
+
+        if sciezka_bedu is None:
+            loguj(f"  Tryb bez beda: wykrywanie mowy mówionej (Side={uzyj_side})...")
+            wzorzec_beda = None
+        else:
+            wzorzec_beda = self.pobierz_wzorzec_beda(
+                sciezka_bedu, uzyj_side, loguj_fn=lambda m: loguj(f"  {m}")
+            )
+
+        self._sprawdz_przerwanie(czy_przerwano_fn)
+        with tempfile.TemporaryDirectory(prefix="ekstraktor_zip_") as katalog_tymczasowy:
+            pliki_do_przetworzenia = przygotuj_pliki_do_analizy(
+                pliki, katalog_tymczasowy, loguj_fn=loguj
+            )
+            self._sprawdz_przerwanie(czy_przerwano_fn)
+            wynik_pcm, data_pliku, wycinki_reaper = self.przetworz_zestaw_plikow(
+                pliki_do_przetworzenia,
+                wzorzec_beda,
+                prog,
+                uzyj_side,
+                scalaj_przerwy=scalaj_przerwy,
+                loguj_fn=loguj,
+                status_fn=lambda s, n=numer, tot=liczba_pozycji: status(f"[{n}/{tot}] {s}"),
+                po_pliku=aktualizuj_postep,
+                czy_przerwano_fn=czy_przerwano_fn,
+            )
+
+        self._sprawdz_przerwanie(czy_przerwano_fn)
+        if not wynik_pcm["fragmenty"]:
+            status_poz(idx, "Brak mowy")
+            loguj(f"  Nie wykryto pasującej mowy dla pozycji #{numer}.")
+            return
+
+        status(f"[{numer}/{liczba_pozycji}] Eksportowanie MP3...")
+        data_do_nazwy = poz.get("niestandardowa_data") or niestandardowa_data or data_pliku
+        sciezka_wyjsciowa = unikalna_sciezka_wyjsciowa(
+            folder_wy, data_do_nazwy, sufiks, zajete_sciezki
+        )
+        _eksportuj_pcm_do_mp3(
+            wynik_pcm["fragmenty"],
+            wynik_pcm["sr"],
+            wynik_pcm["kanaly"],
+            sciezka_wyjsciowa,
+            czy_przerwano_fn=czy_przerwano_fn,
+        )
+        zajete_sciezki.add(os.path.abspath(sciezka_wyjsciowa))
+        zapisane_pliki.append(sciezka_wyjsciowa)
+        projekty_reaper.append(
+            {"sciezka_wyjsciowa": sciezka_wyjsciowa, "wycinki": wycinki_reaper}
+        )
+        status_poz(idx, "Zapisano")
+        loguj(f"  Zapisano: {sciezka_wyjsciowa}")
+
     def wykonaj_kolejke(
         self,
         pozycje,
@@ -2575,8 +2726,7 @@ class SilnikAudio:
         self._sprawdz_przerwanie(czy_przerwano_fn)
 
         liczby_plikow = [policz_pliki_audio_w_zrodle(poz["pliki"]) for poz in pozycje]
-        lacznie_plikow = sum(liczby_plikow)
-        postep(0, max(lacznie_plikow, 1))
+        postep(0, max(sum(liczby_plikow), 1))
 
         zapisane_pliki = []
         projekty_reaper = []
@@ -2593,71 +2743,34 @@ class SilnikAudio:
         for idx, poz in enumerate(pozycje):
             self._sprawdz_przerwanie(czy_przerwano_fn)
             numer = idx + 1
-            pliki = poz["pliki"]
-            sciezka_bedu = poz["sciezka_bedu"]
-            sufiks = poz["sufiks"]
-
             status_poz(idx, "Przetwarzanie...")
             status(f"Kolejka [{numer}/{len(pozycje)}]: {poz['etykieta_beda']}")
             data_poz = poz.get("niestandardowa_data") or niestandardowa_data
             info_daty = f" | Data: {data_poz}" if data_poz else ""
             loguj(
                 f"\n[{numer}/{len(pozycje)}] Bed: {poz['etykieta_beda']} | "
-                f"Sufiks: {sufiks or '(brak)'}{info_daty} | Źródła: {len(pliki)}"
+                f"Sufiks: {poz['sufiks'] or '(brak)'}{info_daty} | Źródła: {len(poz['pliki'])}"
             )
 
             try:
-                if sciezka_bedu is None:
-                    loguj(f"  Tryb bez beda: wykrywanie mowy mówionej (Side={uzyj_side})...")
-                    wzorzec_beda = None
-                else:
-                    wzorzec_beda = self.pobierz_wzorzec_beda(
-                        sciezka_bedu, uzyj_side, loguj_fn=lambda m: loguj(f"  {m}")
-                    )
-
-                self._sprawdz_przerwanie(czy_przerwano_fn)
-                with tempfile.TemporaryDirectory(prefix="ekstraktor_zip_") as katalog_tymczasowy:
-                    pliki_do_przetworzenia = przygotuj_pliki_do_analizy(
-                        pliki, katalog_tymczasowy, loguj_fn=loguj
-                    )
-                    self._sprawdz_przerwanie(czy_przerwano_fn)
-                    wynik_pcm, data_pliku, wycinki_reaper = self.przetworz_zestaw_plikow(
-                        pliki_do_przetworzenia,
-                        wzorzec_beda,
-                        prog,
-                        uzyj_side,
-                        scalaj_przerwy=scalaj_przerwy,
-                        loguj_fn=loguj,
-                        status_fn=lambda s, n=numer, tot=len(pozycje): status(f"[{n}/{tot}] {s}"),
-                        po_pliku=aktualizuj_postep,
-                        czy_przerwano_fn=czy_przerwano_fn,
-                    )
-
-                self._sprawdz_przerwanie(czy_przerwano_fn)
-                if wynik_pcm["fragmenty"]:
-                    status(f"[{numer}/{len(pozycje)}] Eksportowanie MP3...")
-                    data_do_nazwy = poz.get("niestandardowa_data") or niestandardowa_data or data_pliku
-                    sciezka_wyjsciowa = unikalna_sciezka_wyjsciowa(
-                        folder_wy, data_do_nazwy, sufiks, zajete_sciezki
-                    )
-                    _eksportuj_pcm_do_mp3(
-                        wynik_pcm["fragmenty"],
-                        wynik_pcm["sr"],
-                        wynik_pcm["kanaly"],
-                        sciezka_wyjsciowa,
-                        czy_przerwano_fn=czy_przerwano_fn,
-                    )
-                    zajete_sciezki.add(os.path.abspath(sciezka_wyjsciowa))
-                    zapisane_pliki.append(sciezka_wyjsciowa)
-                    projekty_reaper.append(
-                        {"sciezka_wyjsciowa": sciezka_wyjsciowa, "wycinki": wycinki_reaper}
-                    )
-                    status_poz(idx, "Zapisano")
-                    loguj(f"  Zapisano: {sciezka_wyjsciowa}")
-                else:
-                    status_poz(idx, "Brak mowy")
-                    loguj(f"  Nie wykryto pasującej mowy dla pozycji #{numer}.")
-
+                self._przetworz_pozycje_kolejki(
+                    idx,
+                    len(pozycje),
+                    poz,
+                    folder_wy,
+                    prog,
+                    uzyj_side,
+                    scalaj_przerwy,
+                    niestandardowa_data,
+                    zajete_sciezki,
+                    zapisane_pliki,
+                    projekty_reaper,
+                    loguj,
+                    status,
+                    status_poz,
+                    aktualizuj_postep,
+                    czy_przerwano_fn,
+                )
             except AnalizaPrzerwana:
                 status_poz(idx, "Przerwano")
                 raise
@@ -2669,13 +2782,11 @@ class SilnikAudio:
                 postep(licznik["wartosc"], None)
 
         loguj("\n=== Zakończono przetwarzanie kolejki ===")
-        if liczba_bledow > 0:
-            podsumowanie = (
-                f"Zakończono przetwarzanie kolejki ({len(pozycje)} poz., błędów: {liczba_bledow})."
-            )
-        else:
-            podsumowanie = f"Zakończono przetwarzanie kolejki ({len(pozycje)} poz.)."
-
+        podsumowanie = (
+            f"Zakończono przetwarzanie kolejki ({len(pozycje)} poz., błędów: {liczba_bledow})."
+            if liczba_bledow > 0
+            else f"Zakończono przetwarzanie kolejki ({len(pozycje)} poz.)."
+        )
         return {
             "folder_wy": folder_wy,
             "zapisane_pliki": zapisane_pliki,
