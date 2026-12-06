@@ -550,7 +550,10 @@ class OknoGlowne(FluentWidget):
             self._dymek_aktualizacji = None
 
         self._dymek_aktualizacji = DymekPostepuAnalizy(
-            f"Pobieranie {nowa}...", "Łączenie z GitHubem...", self
+            f"Pobieranie {nowa}...",
+            "Łączenie z GitHubem...",
+            self,
+            podpowiedz_zamkniecia="Anuluj pobieranie aktualizacji",
         )
         self._dymek_aktualizacji.closedSignal.connect(self._przy_zamknieciu_dymka_aktualizacji)
         self._dymek_aktualizacji.show()
@@ -1162,12 +1165,42 @@ class OknoGlowne(FluentWidget):
         uklad_zrodlo.addLayout(wiersz_nagl_zrodlo)
 
         self.seg_std_zrodlo = PrzelacznikSegmentowy(self.karta_std_zrodlo)
-        self.seg_std_zrodlo.addItem("folder", "Folder z nagraniami")
         self.seg_std_zrodlo.addItem("pliki", "Wybrane pliki / ZIP")
-        self.seg_std_zrodlo.setCurrentItem("folder")
+        self.seg_std_zrodlo.addItem("folder", "Folder z nagraniami")
+        self.seg_std_zrodlo.setCurrentItem("pliki")
         uklad_zrodlo.addWidget(self.seg_std_zrodlo)
 
         self.stos_std_zrodlo = QStackedWidget(self.karta_std_zrodlo)
+
+        # Podstrona: Wybrane pliki / ZIP (domyślna)
+        str_pliki = QWidget()
+        ukl_pliki = QVBoxLayout(str_pliki)
+        ukl_pliki.setContentsMargins(0, 4, 0, 0)
+        ukl_pliki.setSpacing(10)
+
+        self.drop_std_pliki = DropZoneWidget(
+            "Przeciągnij tutaj pliki audio lub archiwa ZIP",
+            "Albo kliknij, aby wybrać pliki (połączą się alfabetycznie).",
+            akceptuj_foldery=True,
+            parent=str_pliki,
+        )
+        self.drop_std_pliki.pliki_upuszczone.connect(self._ustaw_pliki_standard_z_drop)
+        self.drop_std_pliki.folder_upuszczony.connect(self._ustaw_folder_standard_z_drop)
+        self.drop_std_pliki.blad_upuszczenia.connect(self._pokaz_blad_toast)
+        self.drop_std_pliki.kliknieto.connect(self.wybierz_pliki_standard)
+        ukl_pliki.addWidget(self.drop_std_pliki)
+
+        wiersz_pliki_btn = QHBoxLayout()
+        self.btn_std_pliki = PushButton(FluentIcon.FOLDER_ADD, "Wybierz pliki...", str_pliki)
+        self.btn_std_pliki.clicked.connect(self.wybierz_pliki_standard)
+        self.btn_std_wyczysc = PushButton(FluentIcon.BROOM, "Wyczyść wybór", str_pliki)
+        self.btn_std_wyczysc.clicked.connect(self.wyczysc_pliki_standard)
+        wiersz_pliki_btn.addWidget(self.btn_std_pliki)
+        wiersz_pliki_btn.addWidget(self.btn_std_wyczysc)
+        wiersz_pliki_btn.addStretch(1)
+        ukl_pliki.addLayout(wiersz_pliki_btn)
+
+        self.stos_std_zrodlo.addWidget(str_pliki)
 
         # Podstrona: Folder
         str_folder = QWidget()
@@ -1198,36 +1231,6 @@ class OknoGlowne(FluentWidget):
         lbl_folder_opis.setWordWrap(True)
         ukl_folder.addWidget(lbl_folder_opis)
         self.stos_std_zrodlo.addWidget(str_folder)
-
-        # Podstrona: Wybrane pliki / ZIP
-        str_pliki = QWidget()
-        ukl_pliki = QVBoxLayout(str_pliki)
-        ukl_pliki.setContentsMargins(0, 4, 0, 0)
-        ukl_pliki.setSpacing(10)
-
-        self.drop_std_pliki = DropZoneWidget(
-            "Przeciągnij tutaj pliki audio lub archiwa ZIP",
-            "Albo kliknij, aby wybrać pliki (połączą się alfabetycznie).",
-            akceptuj_foldery=True,
-            parent=str_pliki,
-        )
-        self.drop_std_pliki.pliki_upuszczone.connect(self._ustaw_pliki_standard_z_drop)
-        self.drop_std_pliki.folder_upuszczony.connect(self._ustaw_folder_standard_z_drop)
-        self.drop_std_pliki.blad_upuszczenia.connect(self._pokaz_blad_toast)
-        self.drop_std_pliki.kliknieto.connect(self.wybierz_pliki_standard)
-        ukl_pliki.addWidget(self.drop_std_pliki)
-
-        wiersz_pliki_btn = QHBoxLayout()
-        self.btn_std_pliki = PushButton(FluentIcon.FOLDER_ADD, "Wybierz pliki...", str_pliki)
-        self.btn_std_pliki.clicked.connect(self.wybierz_pliki_standard)
-        self.btn_std_wyczysc = PushButton(FluentIcon.BROOM, "Wyczyść wybór", str_pliki)
-        self.btn_std_wyczysc.clicked.connect(self.wyczysc_pliki_standard)
-        wiersz_pliki_btn.addWidget(self.btn_std_pliki)
-        wiersz_pliki_btn.addWidget(self.btn_std_wyczysc)
-        wiersz_pliki_btn.addStretch(1)
-        ukl_pliki.addLayout(wiersz_pliki_btn)
-
-        self.stos_std_zrodlo.addWidget(str_pliki)
         uklad_zrodlo.addWidget(self.stos_std_zrodlo)
 
         self.seg_std_zrodlo.currentItemChanged.connect(self._przy_zmianie_trybu_zrodla_std)
@@ -1669,7 +1672,7 @@ class OknoGlowne(FluentWidget):
         grupa_wyglad.addSettingCard(karta_motyw)
         uklad.addWidget(grupa_wyglad)
 
-        # 4. Ustawienia zaawansowane (domyślnie zwinięta: parametry detekcji + logi)
+        # 5. Ustawienia zaawansowane (domyślnie zwinięta: parametry detekcji + logi)
         self.karta_zaawansowane = UstawieniaZaawansowaneCard(
             prog=self._prog,
             uzyj_side=self._uzyj_side,
@@ -1686,7 +1689,7 @@ class OknoGlowne(FluentWidget):
         self.pole_logow = self.karta_zaawansowane.pole_logow
         uklad.addWidget(self.karta_zaawansowane)
 
-        # 5. Pomoc i reset
+        # 6. Pomoc i reset
         grupa_sys = SettingCardGroup("Pomoc i reset", self.strona_ustawien)
 
         karta_info = PushSettingCard(
@@ -1710,7 +1713,7 @@ class OknoGlowne(FluentWidget):
         grupa_sys.addSettingCard(self.karta_ust_reset)
         uklad.addWidget(grupa_sys)
 
-        # 6. O programie
+        # 7. O programie
         uklad.addWidget(StrongBodyLabel("O programie", self.strona_ustawien))
         karta_o_prog = CardWidget(self.strona_ustawien)
         ukl_o_prog = QHBoxLayout(karta_o_prog)
@@ -1835,12 +1838,24 @@ class OknoGlowne(FluentWidget):
         self.ustawienia_ui["skroty"] = dict(self._skroty)
         zapisz_ustawienia_ui(self.ustawienia_ui)
 
+    def _otworz_folder_bezpiecznie(self, sciezka):
+        try:
+            otworz_folder(sciezka)
+        except OSError as e:
+            self._pokaz_blad_toast("Nie można otworzyć folderu", str(e))
+
+    def _otworz_plik_bezpiecznie(self, sciezka):
+        try:
+            if not otworz_plik(sciezka):
+                self._pokaz_blad_toast(
+                    "Brak pliku", f"Nie znaleziono pliku: {os.path.basename(sciezka)}"
+                )
+        except OSError as e:
+            self._pokaz_blad_toast("Nie można otworzyć pliku", str(e))
+
     def otworz_folder_wynikow(self):
         cel = self._folder_wyjsciowy or DOMYSLNY_FOLDER_WYJSCIOWY
-        try:
-            otworz_folder(cel)
-        except Exception as e:
-            self._pokaz_blad_toast("Nie można otworzyć folderu", str(e))
+        self._otworz_folder_bezpiecznie(cel)
 
     def _zapisz_folder_wejsciowy_z_pola(self):
         sciezka = self.edit_std_folder.text().strip()
@@ -2047,7 +2062,7 @@ class OknoGlowne(FluentWidget):
     # --- Obsługa źródeł w trybie standardowym ---
 
     def _przy_zmianie_trybu_zrodla_std(self, klucz):
-        self.stos_std_zrodlo.setCurrentIndex(0 if klucz == "folder" else 1)
+        self.stos_std_zrodlo.setCurrentIndex(0 if klucz == "pliki" else 1)
         self._odswiez_licznik_folderu_standard()
 
     def _policz_pliki_w_folderze(self, folder):
@@ -2278,10 +2293,7 @@ class OknoGlowne(FluentWidget):
         if nazwa not in self.bedy:
             return
         sciezka = sciezka_zapisanego_beda(self.bedy, nazwa)
-        if not otworz_plik(sciezka):
-            self._pokaz_blad_toast(
-                "Brak pliku beda", f"Nie znaleziono pliku audio: {os.path.basename(sciezka)}"
-            )
+        self._otworz_plik_bezpiecznie(sciezka)
 
     def _zapisz_bedy_bezpiecznie(self):
         if self._blad_konfiguracji and os.path.isfile(PLIK_KONFIGURACJI):
@@ -2295,7 +2307,14 @@ class OknoGlowne(FluentWidget):
                 return False
             self._blad_konfiguracji = None
 
-        zapisz_bedy_do_pliku(self.bedy)
+        try:
+            zapisz_bedy_do_pliku(self.bedy)
+        except OSError as e:
+            self._pokaz_blad_okno(
+                "Błąd zapisu konfiguracji",
+                f"Nie udało się zapisać pliku konfiguracji ({os.path.basename(PLIK_KONFIGURACJI)}):\n{e}",
+            )
+            return False
         return True
 
     def _wybierz_plik_nowego_beda(self):
@@ -2719,7 +2738,7 @@ class OknoGlowne(FluentWidget):
         self._blad_konfiguracji = None
         self.bedy = {k: dict(v) for k, v in DOMYSLNE_BEDY.items()}
 
-        self.seg_std_zrodlo.setCurrentItem("folder")
+        self.seg_std_zrodlo.setCurrentItem("pliki")
         self._std_zrodlo_wybrane = False
         self._folder_wejsciowy = DOMYSLNY_FOLDER_WEJSCIOWY
         self.ostatni_katalog = (
@@ -2799,6 +2818,12 @@ class OknoGlowne(FluentWidget):
     def uruchom_analize_standard(self):
         if self.przetwarzanie_aktywne:
             return
+        if self._pobieranie_aktualizacji_aktywne:
+            self._pokaz_ostrzezenie(
+                "Pobieranie aktualizacji w toku",
+                "Poczekaj na zakończenie lub anuluj pobieranie aktualizacji przed rozpoczęciem analizy.",
+            )
+            return
 
         tryb_zrodla = self.seg_std_zrodlo.currentRouteKey()
         folder_we = self.edit_std_folder.text().strip()
@@ -2844,6 +2869,12 @@ class OknoGlowne(FluentWidget):
 
     def uruchom_kolejke(self):
         if self.przetwarzanie_aktywne:
+            return
+        if self._pobieranie_aktualizacji_aktywne:
+            self._pokaz_ostrzezenie(
+                "Pobieranie aktualizacji w toku",
+                "Poczekaj na zakończenie lub anuluj pobieranie aktualizacji przed uruchomieniem kolejki.",
+            )
             return
 
         if not self.kolejka:
@@ -2938,7 +2969,14 @@ class OknoGlowne(FluentWidget):
         self.watek_roboczy.zakonczono_signal.connect(self._po_zakonczeniu_pracy)
         self.watek_roboczy.przerwano_signal.connect(self._po_przerwaniu_pracy)
         self.watek_roboczy.blad_signal.connect(self._po_bledzie_pracy)
+        self.watek_roboczy.finished.connect(self._wyczysc_watek_roboczy)
         self.watek_roboczy.start()
+
+    def _wyczysc_watek_roboczy(self):
+        watek = self.watek_roboczy
+        self.watek_roboczy = None
+        if watek is not None:
+            watek.deleteLater()
 
     def _aktualizuj_postep_dymka(self, wartosc, maksimum):
         if maksimum > 0:
@@ -3039,9 +3077,9 @@ class OknoGlowne(FluentWidget):
             folder_wy=wynik["folder_wy"],
             zapisane_pliki=zapisane,
             projekty_reaper=wynik.get("projekty_reaper", []),
-            on_otworz_folder=otworz_folder,
+            on_otworz_folder=self._otworz_folder_bezpiecznie,
             on_popraw_reaper=self.otworz_w_reaperze,
-            on_otworz_plik=otworz_plik,
+            on_otworz_plik=self._otworz_plik_bezpiecznie,
             parent=self,
         )
         dialog.exec()
@@ -3125,7 +3163,7 @@ class OknoGlowne(FluentWidget):
                 "Zapisano projekt REAPER",
                 f"Wygenerowano pliki .rpp ({len(sciezki_rpp)}) w folderze wynikowym.",
             )
-            otworz_folder(folder_wy)
+            self._otworz_folder_bezpiecznie(folder_wy)
             return
 
         try:
@@ -3205,11 +3243,9 @@ class OknoGlowne(FluentWidget):
         watek.blockSignals(True)
         watek.przerwij()
         if watek.isRunning():
-            watek.wait(2500)
+            watek.wait(5000)
         if watek.isRunning():
             watek.setParent(None)
-            watek.terminate()
-            watek.wait(1000)
         self.watek_roboczy = None
 
     def closeEvent(self, event):

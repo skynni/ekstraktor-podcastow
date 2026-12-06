@@ -567,10 +567,6 @@ class PoleLiczbowe(DoubleSpinBox):
         super().changeEvent(event)
         self._dopasuj_pole_tekstu()
 
-    def paintEvent(self, event):
-        self._dopasuj_pole_tekstu()
-        super().paintEvent(event)
-
 
 class UstawieniaZaawansowaneCard(CardWidget):
     """Domyślnie zwinięta karta łącząca parametry detekcji oraz podgląd logów analizy."""
@@ -744,7 +740,7 @@ class PrzyciskSkrotu(PushButton):
     skrot_nagrany = Signal(str)
     nagrywanie_zmienione = Signal(bool)
 
-    _MODYFIKATORY_Tylko = {
+    _MODYFIKATORY_TYLKO = {
         Qt.Key.Key_Control,
         Qt.Key.Key_Shift,
         Qt.Key.Key_Alt,
@@ -826,7 +822,7 @@ class PrzyciskSkrotu(PushButton):
             return
 
         klawisz = event.key()
-        if klawisz in self._MODYFIKATORY_Tylko or klawisz == Qt.Key.Key_unknown:
+        if klawisz in self._MODYFIKATORY_TYLKO or klawisz == Qt.Key.Key_unknown:
             event.accept()
             return
 
@@ -1338,9 +1334,10 @@ class OknoEdycjiPozycjiKolejkiDialog(MessageBoxBase):
 class DymekPostepuAnalizy(StateToolTip):
     """StateToolTip w prawym górnym rogu: kręcące się strzałki -> ptaszek (sukces) lub X (przerwanie/błąd)."""
 
-    def __init__(self, tytul, tresc, parent=None):
+    def __init__(self, tytul, tresc, parent=None, podpowiedz_zamkniecia="Ukryj powiadomienie"):
         self._stan = "trwa"
         super().__init__(tytul, tresc, parent)
+        self.closeButton.setToolTip(podpowiedz_zamkniecia)
         self.dopasuj_rozmiar_i_pozycje()
 
     def dopasuj_rozmiar_i_pozycje(self):
