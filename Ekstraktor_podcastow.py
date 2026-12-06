@@ -3,7 +3,6 @@ import sys
 import ctypes
 import subprocess
 import multiprocessing
-from datetime import datetime
 
 from aktualizator import (
     NAZWA_FOLDERU_STAGING,
