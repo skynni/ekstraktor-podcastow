@@ -1,0 +1,189 @@
+import hashlib
+import io
+import os
+import tempfile
+import unittest
+import urllib.request
+import zipfile
+from unittest import mock
+
+import numpy as np
+
+from tests._wsparcie import wczytaj_audio_engine
+
+ae = wczytaj_audio_engine()
+
+
+class _FakeHTTPResponse:
+    def __init__(self, data: bytes):
+        self._buf = io.BytesIO(data)
+        self.headers = {"Content-Length": str(len(data))}
+
+    def read(self, n=-1):
+        return self._buf.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self._buf.close()
+        return False
+
+
+class TestAudioEngine(unittest.TestCase):
+    def test_strazniki_pustego_i_cichego_audio(self):
+        tiny = np.zeros((100, 2), dtype=np.int16)
+        mspec, loge, difflen = ae._oblicz_cechy_segmentera_z_pcm(tiny, 44100)
+        self.assertIsNone(mspec)
+        self.assertIsNone(loge)
+        self.assertEqual(difflen, 0)
+
+        silnik = ae.SilnikAudio()
+        self.assertEqual(silnik._segmentuj_z_cech(None, None, 0), [])
+
+        silent_mspec = np.full((100, 24), -np.inf, dtype=np.float32)
+        silent_loge = np.full(100, -np.inf, dtype=np.float32)
+        self.assertEqual(silnik._segmentuj_z_cech(silent_mspec, silent_loge, 0), [])
+
+    def test_eksport_mp3_raportuje_blad_ffmpeg(self):
+        class _BrokenStdin:
+            def __init__(self):
+                self.closed = False
+
+            def write(self, _chunk):
+                raise BrokenPipeError("pipe closed")
+
+            def close(self):
+                self.closed = True
+
+        class _FakeFfmpegProc:
+            def __init__(self, stderr_file):
+                self.stdin = _BrokenStdin()
+                self.returncode = 1
+                self._stderr_file = stderr_file
+
+            def wait(self, timeout=None):
+                self._stderr_file.write(b"ffmpeg: permission denied")
+                self._stderr_file.flush()
+                return 1
+
+            def poll(self):
+                return 1
+
+        def _fake_popen(_cmd, **kwargs):
+            return _FakeFfmpegProc(kwargs["stderr"])
+
+        with tempfile.TemporaryDirectory() as td:
+            cel = os.path.join(td, "out.mp3")
+            with mock.patch.object(ae.subprocess, "Popen", side_effect=_fake_popen):
+                with self.assertRaises(RuntimeError) as ctx:
+                    ae._eksportuj_pcm_do_mp3([b"\x00" * 16], 44100, 2, cel)
+            self.assertIn("Błąd eksportu MP3", str(ctx.exception))
+            self.assertIn("permission denied", str(ctx.exception))
+
+    def test_aktualizacja_odrzuca_obcy_host_i_bledne_sha256(self):
+        with tempfile.TemporaryDirectory() as td:
+            staging = os.path.join(td, "_update_staging")
+
+            with self.assertRaises(ValueError) as ctx_host:
+                ae.pobierz_i_rozpakuj_aktualizacje(
+                    url_zip="https://evil.example.com/app.zip",
+                    nazwa_zip="app.zip",
+                    url_sha256=None,
+                    katalog_docelowy=staging,
+                )
+            self.assertIn("Nieprawidłowy adres URL", str(ctx_host.exception))
+
+            zip_path = os.path.join(td, "pkg.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("Ekstraktor_podcastow/Ekstraktor_podcastow.exe", b"EXE")
+            with open(zip_path, "rb") as f:
+                zip_bytes = f.read()
+
+            def _fake_open_bad_sha(req, *args, **kwargs):
+                url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+                if url.endswith(".zip"):
+                    return _FakeHTTPResponse(zip_bytes)
+                return _FakeHTTPResponse(b"<html>not a hash</html>")
+
+            with mock.patch.object(urllib.request, "urlopen", side_effect=_fake_open_bad_sha):
+                with self.assertRaises(ValueError) as ctx_sha:
+                    ae.pobierz_i_rozpakuj_aktualizacje(
+                        url_zip="https://github.com/skynni/ekstraktor-podcastow/releases/download/v2.2.0/pkg.zip",
+                        nazwa_zip="pkg.zip",
+                        url_sha256="https://github.com/skynni/ekstraktor-podcastow/releases/download/v2.2.0/SHA256SUMS.txt",
+                        katalog_docelowy=staging,
+                    )
+            self.assertIn("SHA256SUMS.txt", str(ctx_sha.exception))
+            self.assertFalse(os.path.exists(staging))
+
+    def test_aktualizacja_akceptuje_poprawne_sha256_i_rozpakowuje(self):
+        with tempfile.TemporaryDirectory() as td:
+            staging = os.path.join(td, "_update_staging")
+            zip_path = os.path.join(td, "pkg.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("Ekstraktor_podcastow/Ekstraktor_podcastow.exe", b"EXE_OK")
+            with open(zip_path, "rb") as f:
+                zip_bytes = f.read()
+            sha_hex = hashlib.sha256(zip_bytes).hexdigest()
+
+            def _fake_open_ok(req, *args, **kwargs):
+                url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+                if url.endswith(".zip"):
+                    return _FakeHTTPResponse(zip_bytes)
+                return _FakeHTTPResponse(f"{sha_hex}  pkg.zip\n".encode("ascii"))
+
+            with mock.patch.object(urllib.request, "urlopen", side_effect=_fake_open_ok):
+                wynik = ae.pobierz_i_rozpakuj_aktualizacje(
+                    url_zip="https://github.com/skynni/ekstraktor-podcastow/releases/download/v2.2.0/pkg.zip",
+                    nazwa_zip="pkg.zip",
+                    url_sha256="https://github.com/skynni/ekstraktor-podcastow/releases/download/v2.2.0/SHA256SUMS.txt",
+                    katalog_docelowy=staging,
+                )
+
+            self.assertTrue(os.path.isfile(wynik["sciezka_exe"]))
+            self.assertTrue(wynik["zweryfikowano_sha256"])
+
+    def test_reaper_zip_reuse_brakujacy_wpis_i_generowanie_rpp(self):
+        with tempfile.TemporaryDirectory() as td:
+            zp = os.path.join(td, "src.zip")
+            out_dir = os.path.join(td, "zrodla")
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.writestr("a.mp3", b"AUDIO_DATA_12345")
+
+            p1 = ae._wypakuj_pojedynczy_wpis_zip(zp, "a.mp3", out_dir, set())
+            mtime1 = os.path.getmtime(p1)
+            p2 = ae._wypakuj_pojedynczy_wpis_zip(zp, "a.mp3", out_dir, set())
+            self.assertEqual(p1, p2)
+            self.assertEqual(os.path.getmtime(p2), mtime1)
+
+            with self.assertRaises(FileNotFoundError) as ctx:
+                ae._wypakuj_pojedynczy_wpis_zip(zp, "brak.mp3", out_dir, set())
+            self.assertIn("brakuje pliku", str(ctx.exception))
+
+            mp3_wynik = os.path.join(td, "2026.12.06_POR.mp3")
+            projekt_reaper = {
+                "sciezka_wyjsciowa": mp3_wynik,
+                "wycinki": [
+                    {
+                        "zip_zrodlo": zp,
+                        "zip_wpis": "a.mp3",
+                        "nazwa_zrodla": "a.mp3",
+                        "pozycja_sek": 0.0,
+                        "start_sek": 10.0,
+                        "dlugosc_sek": 12.5,
+                        "sample_rate": 44100,
+                    }
+                ],
+            }
+            sciezka_rpp = ae.utworz_projekt_reaper(projekt_reaper)
+            self.assertTrue(os.path.isfile(sciezka_rpp))
+            with open(sciezka_rpp, encoding="utf-8") as f:
+                tresc_rpp = f.read()
+            self.assertIn("<REAPER_PROJECT", tresc_rpp)
+            self.assertIn("LENGTH 12.500000", tresc_rpp)
+            self.assertIn("SOFFS 10.000000", tresc_rpp)
+
+
+if __name__ == "__main__":
+    unittest.main()
