@@ -97,7 +97,7 @@ def _podlacz_lokalne_modele_portable():
 _podlacz_lokalne_modele_portable()
 
 # Domyślne bedy: nazwa -> {"plik": nazwa_lub_sciezka, "sufiks": sufiks, "domyslne": True}
-WERSJA_APLIKACJI = "2.1.2"
+WERSJA_APLIKACJI = "2.2.0"
 GITHUB_REPO = "skynni/ekstraktor-podcastow"
 URL_GITHUB_RELEASES = f"https://github.com/{GITHUB_REPO}/releases"
 URL_GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
