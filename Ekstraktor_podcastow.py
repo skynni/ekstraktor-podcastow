@@ -3311,10 +3311,31 @@ class OknoGlowne(FluentWidget):
         event.accept()
 
 
+def _zweryfikuj_srodowisko_uruchomieniowe():
+    """Weryfikuje działanie natywnych DLL (soxr, soundfile) podczas smoke-testu."""
+    import io
+    import numpy as np
+    import soundfile as sf
+    import soxr
+
+    probki = np.zeros(64, dtype=np.float32)
+    przeskalowane = soxr.resample(probki, 44100, 16000)
+    if len(przeskalowane) == 0:
+        raise RuntimeError("soxr.resample zwrócił pusty bufor.")
+
+    bufor = io.BytesIO()
+    sf.write(bufor, probki, 16000, format="WAV")
+    bufor.seek(0)
+    odczyt, sr = sf.read(bufor)
+    if sr != 16000 or len(odczyt) != 64:
+        raise RuntimeError("Niepoprawny odczyt kontrolny z soundfile.")
+
+
 def main():
     multiprocessing.freeze_support()
     if "--sprawdz-srodowisko" in sys.argv:
         # Szybki smoke-test po zbudowaniu paczki portable (weryfikuje importy i DLL bez otwierania GUI)
+        _zweryfikuj_srodowisko_uruchomieniowe()
         sys.exit(0)
     if sys.platform == "win32":
         try:
