@@ -492,6 +492,39 @@ class OknoGlowne(FluentWidget):
                 f"Korzystasz z najnowszej wersji (v{WERSJA_APLIKACJI}).",
             )
 
+    def _wyznacz_katalog_pobrania_aktualizacji(self, nowa_wersja):
+        bezpieczna_nazwa = (
+            "".join(c if (c.isalnum() or c in "._-") else "_" for c in nowa_wersja).strip("_")
+            or "nowa"
+        )
+        czy_in_place = bool(getattr(sys, "frozen", False)) and czy_katalog_zapisywalny(
+            KATALOG_SKRYPTU
+        )
+        if czy_in_place:
+            return os.path.join(KATALOG_SKRYPTU, NAZWA_FOLDERU_STAGING), True
+        katalog_pobrane = os.path.join(
+            pobierz_katalog_pobrane(), f"Ekstraktor_podcastow_{bezpieczna_nazwa}"
+        )
+        return katalog_pobrane, False
+
+    def _otworz_dymek_aktualizacji(self, nowa_wersja):
+        if self._dymek_aktualizacji is not None:
+            try:
+                self._dymek_aktualizacji.close()
+            except RuntimeError:
+                pass
+            self._dymek_aktualizacji = None
+
+        self._dymek_aktualizacji = DymekPostepuAnalizy(
+            f"Pobieranie {nowa_wersja}...",
+            "Łączenie z GitHubem...",
+            self,
+            podpowiedz_zamkniecia="Anuluj pobieranie aktualizacji",
+        )
+        self._dymek_aktualizacji.closedSignal.connect(self._przy_zamknieciu_dymka_aktualizacji)
+        self._dymek_aktualizacji.show()
+        self._dymek_aktualizacji.raise_()
+
     def rozpocznij_pobieranie_aktualizacji(self):
         info = self._info_aktualizacji or {}
         nowa = info.get("nowa_wersja")
@@ -523,18 +556,7 @@ class OknoGlowne(FluentWidget):
             self._otworz_strone_aktualizacji()
             return
 
-        bezpieczna_nazwa = (
-            "".join(c if (c.isalnum() or c in "._-") else "_" for c in nowa).strip("_") or "nowa"
-        )
-        czy_in_place = bool(getattr(sys, "frozen", False)) and czy_katalog_zapisywalny(
-            KATALOG_SKRYPTU
-        )
-        if czy_in_place:
-            katalog_docelowy = os.path.join(KATALOG_SKRYPTU, NAZWA_FOLDERU_STAGING)
-        else:
-            katalog_docelowy = os.path.join(
-                pobierz_katalog_pobrane(), f"Ekstraktor_podcastow_{bezpieczna_nazwa}"
-            )
+        katalog_docelowy, czy_in_place = self._wyznacz_katalog_pobrania_aktualizacji(nowa)
 
         self._zamknij_baner_aktualizacji()
         self._pobieranie_aktualizacji_aktywne = True
@@ -542,22 +564,7 @@ class OknoGlowne(FluentWidget):
         if hasattr(self, "btn_sprawdz_aktualizacje"):
             self.btn_sprawdz_aktualizacje.setEnabled(False)
 
-        if self._dymek_aktualizacji is not None:
-            try:
-                self._dymek_aktualizacji.close()
-            except RuntimeError:
-                pass
-            self._dymek_aktualizacji = None
-
-        self._dymek_aktualizacji = DymekPostepuAnalizy(
-            f"Pobieranie {nowa}...",
-            "Łączenie z GitHubem...",
-            self,
-            podpowiedz_zamkniecia="Anuluj pobieranie aktualizacji",
-        )
-        self._dymek_aktualizacji.closedSignal.connect(self._przy_zamknieciu_dymka_aktualizacji)
-        self._dymek_aktualizacji.show()
-        self._dymek_aktualizacji.raise_()
+        self._otworz_dymek_aktualizacji(nowa)
 
         parametry = {
             "url_zip": url_zip,
@@ -1135,12 +1142,16 @@ class OknoGlowne(FluentWidget):
     # --- Strona 1: Analiza (tryb standardowy) ---
 
     def _zbuduj_strone_analizy(self):
-        self.strona_analizy, uklad_zew, uklad, self.scroll_analizy = _utworz_przewijana_strone(
+        self.strona_analizy, _uklad_zew, uklad, self.scroll_analizy = _utworz_przewijana_strone(
             "strona_analizy", self
         )
         uklad.setContentsMargins(28, 10, 28, 14)
 
-        # Karta 1: Nagrania wejściowe (z obsługą Drag & Drop)
+        uklad.addWidget(self._zbuduj_karte_zrodla_pasma())
+        uklad.addWidget(self._zbuduj_karte_beda_pasma())
+        uklad.addStretch(1)
+
+    def _zbuduj_karte_zrodla_pasma(self):
         self.karta_std_zrodlo = KartaZUpuszczaniem(
             on_pliki=self._ustaw_pliki_standard_z_drop,
             on_folder=self._ustaw_folder_standard_z_drop,
@@ -1171,8 +1182,14 @@ class OknoGlowne(FluentWidget):
         uklad_zrodlo.addWidget(self.seg_std_zrodlo)
 
         self.stos_std_zrodlo = QStackedWidget(self.karta_std_zrodlo)
+        self.stos_std_zrodlo.addWidget(self._zbuduj_podstrone_plikow_pasma())
+        self.stos_std_zrodlo.addWidget(self._zbuduj_podstrone_folderu_pasma())
+        uklad_zrodlo.addWidget(self.stos_std_zrodlo)
 
-        # Podstrona: Wybrane pliki / ZIP (domyślna)
+        self.seg_std_zrodlo.currentItemChanged.connect(self._przy_zmianie_trybu_zrodla_std)
+        return self.karta_std_zrodlo
+
+    def _zbuduj_podstrone_plikow_pasma(self):
         str_pliki = QWidget()
         ukl_pliki = QVBoxLayout(str_pliki)
         ukl_pliki.setContentsMargins(0, 4, 0, 0)
@@ -1199,10 +1216,9 @@ class OknoGlowne(FluentWidget):
         wiersz_pliki_btn.addWidget(self.btn_std_wyczysc)
         wiersz_pliki_btn.addStretch(1)
         ukl_pliki.addLayout(wiersz_pliki_btn)
+        return str_pliki
 
-        self.stos_std_zrodlo.addWidget(str_pliki)
-
-        # Podstrona: Folder
+    def _zbuduj_podstrone_folderu_pasma(self):
         str_folder = QWidget()
         ukl_folder = QVBoxLayout(str_folder)
         ukl_folder.setContentsMargins(0, 4, 0, 0)
@@ -1230,13 +1246,9 @@ class OknoGlowne(FluentWidget):
         )
         lbl_folder_opis.setWordWrap(True)
         ukl_folder.addWidget(lbl_folder_opis)
-        self.stos_std_zrodlo.addWidget(str_folder)
-        uklad_zrodlo.addWidget(self.stos_std_zrodlo)
+        return str_folder
 
-        self.seg_std_zrodlo.currentItemChanged.connect(self._przy_zmianie_trybu_zrodla_std)
-        uklad.addWidget(self.karta_std_zrodlo)
-
-        # Karta 2: Wybór podkładu (Beda)
+    def _zbuduj_karte_beda_pasma(self):
         karta_bed = CardWidget(self.strona_analizy)
         uklad_bed = QVBoxLayout(karta_bed)
         uklad_bed.setContentsMargins(18, 16, 18, 16)
@@ -1309,8 +1321,7 @@ class OknoGlowne(FluentWidget):
 
         uklad_bed.addWidget(self.stos_std_bed)
         self.seg_std_bed.currentItemChanged.connect(self._przy_zmianie_typu_beda_std)
-        uklad.addWidget(karta_bed)
-        uklad.addStretch(1)
+        return karta_bed
 
     # --- Strona 2: Kolejka ---
 
@@ -1326,7 +1337,11 @@ class OknoGlowne(FluentWidget):
         uklad.setContentsMargins(28, 10, 28, 12)
         uklad.setSpacing(12)
 
-        # Karta 1: Formularz dodawania pozycji (obsługuje Drag & Drop)
+        uklad.addWidget(self._zbuduj_karte_formularza_kolejki(kontener_gora))
+        uklad.addWidget(self._zbuduj_karte_tabeli_kolejki(kontener_gora), 1)
+        uklad_zew.addWidget(kontener_gora, 1)
+
+    def _zbuduj_karte_formularza_kolejki(self, rodzic):
         self.karta_kol_form = KartaZUpuszczaniem(
             on_pliki=self._ustaw_pliki_kolejki_z_drop,
             on_folder=None,
@@ -1337,7 +1352,7 @@ class OknoGlowne(FluentWidget):
             on_drag_enter_okno=self._anuluj_ukrycie_overlay,
             on_drag_leave_okno=self._zaplanuj_ukrycie_overlay,
             on_drop_zakonczony=self._ukryj_wszystkie_overlaye,
-            parent=kontener_gora,
+            parent=rodzic,
         )
         uklad_form = QVBoxLayout(self.karta_kol_form)
         uklad_form.setContentsMargins(18, 14, 18, 14)
@@ -1368,60 +1383,7 @@ class OknoGlowne(FluentWidget):
         self.seg_kol_bed.setCurrentItem("zapisany")
         uklad_form.addWidget(self.seg_kol_bed)
 
-        self.stos_kol_bed = QStackedWidget(self.karta_kol_form)
-
-        # Kolejka -> Zapisany bed
-        str_kz = QWidget()
-        ukl_kz = QHBoxLayout(str_kz)
-        ukl_kz.setContentsMargins(0, 2, 0, 0)
-        ukl_kz.setSpacing(12)
-        self.combo_kol_bed = ComboBox(str_kz)
-        self.combo_kol_bed.setMinimumWidth(250)
-        self.combo_kol_bed.currentTextChanged.connect(self._aktualizuj_podglad_beda_kol)
-        self.lbl_kol_bed_info = CaptionLabel("", str_kz)
-        ukl_kz.addWidget(self.combo_kol_bed)
-        ukl_kz.addWidget(self.lbl_kol_bed_info, 1)
-        self.stos_kol_bed.addWidget(str_kz)
-
-        # Kolejka -> Custom bed
-        str_kc = QWidget()
-        ukl_kc = QHBoxLayout(str_kc)
-        ukl_kc.setContentsMargins(0, 2, 0, 0)
-        ukl_kc.setSpacing(8)
-        self.edit_kol_custom_bed = LineEdit(str_kc)
-        self.edit_kol_custom_bed.setAcceptDrops(False)
-        self.edit_kol_custom_bed.setPlaceholderText("Ścieżka do pliku customowego beda...")
-        self.btn_kol_custom_bed = PushButton(FluentIcon.FOLDER, "Wybierz plik...", str_kc)
-        self.btn_kol_custom_bed.clicked.connect(self.wybierz_custom_bed_kolejki)
-        self.edit_kol_custom_sufiks = LineEdit(str_kc)
-        self.edit_kol_custom_sufiks.setAcceptDrops(False)
-        self.edit_kol_custom_sufiks.setPlaceholderText("_CUSTOM")
-        self.edit_kol_custom_sufiks.setFixedWidth(120)
-        self.edit_kol_custom_sufiks.textChanged.connect(self._odswiez_podglad_nazwy_kol)
-        ukl_kc.addWidget(self.edit_kol_custom_bed, 1)
-        ukl_kc.addWidget(self.btn_kol_custom_bed)
-        ukl_kc.addWidget(BodyLabel("Sufiks:", str_kc))
-        ukl_kc.addWidget(self.edit_kol_custom_sufiks)
-        self.stos_kol_bed.addWidget(str_kc)
-
-        # Kolejka -> Brak beda
-        str_kb = QWidget()
-        ukl_kb = QHBoxLayout(str_kb)
-        ukl_kb.setContentsMargins(0, 2, 0, 0)
-        ukl_kb.setSpacing(10)
-        ukl_kb.addWidget(
-            CaptionLabel("Wykrywanie samych wypowiedzi (bez pliku podkładu).", str_kb), 1
-        )
-        self.edit_kol_brak_sufiks = LineEdit(str_kb)
-        self.edit_kol_brak_sufiks.setAcceptDrops(False)
-        self.edit_kol_brak_sufiks.setText(DOMYSLNY_SUFIKS_BRAK_BEDA)
-        self.edit_kol_brak_sufiks.setPlaceholderText("_MOWA")
-        self.edit_kol_brak_sufiks.setFixedWidth(120)
-        self.edit_kol_brak_sufiks.textChanged.connect(self._odswiez_podglad_nazwy_kol)
-        ukl_kb.addWidget(BodyLabel("Sufiks:", str_kb))
-        ukl_kb.addWidget(self.edit_kol_brak_sufiks)
-        self.stos_kol_bed.addWidget(str_kb)
-
+        self.stos_kol_bed = self._zbuduj_stos_bedow_kolejki(self.karta_kol_form)
         uklad_form.addWidget(self.stos_kol_bed)
         self.seg_kol_bed.currentItemChanged.connect(self._przy_zmianie_typu_beda_kol)
 
@@ -1455,11 +1417,66 @@ class OknoGlowne(FluentWidget):
         self.btn_dodaj_do_kolejki.clicked.connect(self.dodaj_do_kolejki)
         wiersz_dodaj.addWidget(self.btn_dodaj_do_kolejki)
         uklad_form.addLayout(wiersz_dodaj)
+        return self.karta_kol_form
 
-        uklad.addWidget(self.karta_kol_form)
+    def _zbuduj_stos_bedow_kolejki(self, rodzic):
+        stos = QStackedWidget(rodzic)
 
-        # Karta 2: Tabela kolejki
-        karta_tabela = CardWidget(kontener_gora)
+        # Kolejka -> Zapisany bed
+        str_kz = QWidget()
+        ukl_kz = QHBoxLayout(str_kz)
+        ukl_kz.setContentsMargins(0, 2, 0, 0)
+        ukl_kz.setSpacing(12)
+        self.combo_kol_bed = ComboBox(str_kz)
+        self.combo_kol_bed.setMinimumWidth(250)
+        self.combo_kol_bed.currentTextChanged.connect(self._aktualizuj_podglad_beda_kol)
+        self.lbl_kol_bed_info = CaptionLabel("", str_kz)
+        ukl_kz.addWidget(self.combo_kol_bed)
+        ukl_kz.addWidget(self.lbl_kol_bed_info, 1)
+        stos.addWidget(str_kz)
+
+        # Kolejka -> Custom bed
+        str_kc = QWidget()
+        ukl_kc = QHBoxLayout(str_kc)
+        ukl_kc.setContentsMargins(0, 2, 0, 0)
+        ukl_kc.setSpacing(8)
+        self.edit_kol_custom_bed = LineEdit(str_kc)
+        self.edit_kol_custom_bed.setAcceptDrops(False)
+        self.edit_kol_custom_bed.setPlaceholderText("Ścieżka do pliku customowego beda...")
+        self.btn_kol_custom_bed = PushButton(FluentIcon.FOLDER, "Wybierz plik...", str_kc)
+        self.btn_kol_custom_bed.clicked.connect(self.wybierz_custom_bed_kolejki)
+        self.edit_kol_custom_sufiks = LineEdit(str_kc)
+        self.edit_kol_custom_sufiks.setAcceptDrops(False)
+        self.edit_kol_custom_sufiks.setPlaceholderText("_CUSTOM")
+        self.edit_kol_custom_sufiks.setFixedWidth(120)
+        self.edit_kol_custom_sufiks.textChanged.connect(self._odswiez_podglad_nazwy_kol)
+        ukl_kc.addWidget(self.edit_kol_custom_bed, 1)
+        ukl_kc.addWidget(self.btn_kol_custom_bed)
+        ukl_kc.addWidget(BodyLabel("Sufiks:", str_kc))
+        ukl_kc.addWidget(self.edit_kol_custom_sufiks)
+        stos.addWidget(str_kc)
+
+        # Kolejka -> Brak beda
+        str_kb = QWidget()
+        ukl_kb = QHBoxLayout(str_kb)
+        ukl_kb.setContentsMargins(0, 2, 0, 0)
+        ukl_kb.setSpacing(10)
+        ukl_kb.addWidget(
+            CaptionLabel("Wykrywanie samych wypowiedzi (bez pliku podkładu).", str_kb), 1
+        )
+        self.edit_kol_brak_sufiks = LineEdit(str_kb)
+        self.edit_kol_brak_sufiks.setAcceptDrops(False)
+        self.edit_kol_brak_sufiks.setText(DOMYSLNY_SUFIKS_BRAK_BEDA)
+        self.edit_kol_brak_sufiks.setPlaceholderText("_MOWA")
+        self.edit_kol_brak_sufiks.setFixedWidth(120)
+        self.edit_kol_brak_sufiks.textChanged.connect(self._odswiez_podglad_nazwy_kol)
+        ukl_kb.addWidget(BodyLabel("Sufiks:", str_kb))
+        ukl_kb.addWidget(self.edit_kol_brak_sufiks)
+        stos.addWidget(str_kb)
+        return stos
+
+    def _zbuduj_karte_tabeli_kolejki(self, rodzic):
+        karta_tabela = CardWidget(rodzic)
         uklad_tab = QVBoxLayout(karta_tabela)
         uklad_tab.setContentsMargins(18, 14, 18, 14)
         uklad_tab.setSpacing(10)
@@ -1524,9 +1541,7 @@ class OknoGlowne(FluentWidget):
         self.tabela_kolejki.setColumnWidth(5, 112)
 
         uklad_tab.addWidget(self.tabela_kolejki, 1)
-        uklad.addWidget(karta_tabela, 1)
-
-        uklad_zew.addWidget(kontener_gora, 1)
+        return karta_tabela
 
     # --- Strona ustawień (w tym zarządzanie bedami) ---
 
@@ -1568,6 +1583,29 @@ class OknoGlowne(FluentWidget):
         uklad.addWidget(grupa_folder)
 
         # 2. Zarządzanie bedami
+        self._zbuduj_sekcje_bedow_w_ustawieniach(uklad)
+
+        # 3. Skróty klawiszowe (pod zarządzaniem bedami)
+        self.karta_skrotow = KartaSkrotowKlawiszowych(
+            skroty=self._skroty,
+            on_zmiana_skrotu=self._zmien_skrot_klawiszowy,
+            on_reset_skrotow=self._resetuj_skroty_klawiszowe,
+            parent=self.strona_ustawien,
+        )
+        self.karta_skrotow.zmieniono_rozwiniecie.connect(self._przy_rozwinieciu_skrotow)
+        self.karta_skrotow.nagrywanie_aktywne.connect(self._ustaw_pauze_skrotow)
+        uklad.addWidget(self.karta_skrotow)
+
+        # 4-6. Wygląd, ustawienia zaawansowane, pomoc i reset
+        self._zbuduj_sekcje_wygladu_i_pomocy(uklad)
+
+        # 7. O programie
+        self._zbuduj_sekcje_o_programie(uklad)
+
+        self._odswiez_styl_wersji()
+        uklad.addStretch(1)
+
+    def _zbuduj_sekcje_bedow_w_ustawieniach(self, uklad):
         uklad.addWidget(StrongBodyLabel("Zarządzanie bedami", self.strona_ustawien))
 
         karta_dodaj = CardWidget(self.strona_ustawien)
@@ -1642,18 +1680,7 @@ class OknoGlowne(FluentWidget):
         ukl_lista.addWidget(self.tabela_bedow)
         uklad.addWidget(karta_lista)
 
-        # 3. Skróty klawiszowe (pod zarządzaniem bedami)
-        self.karta_skrotow = KartaSkrotowKlawiszowych(
-            skroty=self._skroty,
-            on_zmiana_skrotu=self._zmien_skrot_klawiszowy,
-            on_reset_skrotow=self._resetuj_skroty_klawiszowe,
-            parent=self.strona_ustawien,
-        )
-        self.karta_skrotow.zmieniono_rozwiniecie.connect(self._przy_rozwinieciu_skrotow)
-        self.karta_skrotow.nagrywanie_aktywne.connect(self._ustaw_pauze_skrotow)
-        uklad.addWidget(self.karta_skrotow)
-
-        # 4. Wygląd
+    def _zbuduj_sekcje_wygladu_i_pomocy(self, uklad):
         grupa_wyglad = SettingCardGroup("Wygląd", self.strona_ustawien)
         karta_motyw = SettingCard(
             FluentIcon.BRUSH,
@@ -1672,7 +1699,6 @@ class OknoGlowne(FluentWidget):
         grupa_wyglad.addSettingCard(karta_motyw)
         uklad.addWidget(grupa_wyglad)
 
-        # 5. Ustawienia zaawansowane (domyślnie zwinięta: parametry detekcji + logi)
         self.karta_zaawansowane = UstawieniaZaawansowaneCard(
             prog=self._prog,
             uzyj_side=self._uzyj_side,
@@ -1689,9 +1715,7 @@ class OknoGlowne(FluentWidget):
         self.pole_logow = self.karta_zaawansowane.pole_logow
         uklad.addWidget(self.karta_zaawansowane)
 
-        # 6. Pomoc i reset
         grupa_sys = SettingCardGroup("Pomoc i reset", self.strona_ustawien)
-
         karta_info = PushSettingCard(
             "Otwórz opis",
             FluentIcon.INFO,
@@ -1713,7 +1737,7 @@ class OknoGlowne(FluentWidget):
         grupa_sys.addSettingCard(self.karta_ust_reset)
         uklad.addWidget(grupa_sys)
 
-        # 7. O programie
+    def _zbuduj_sekcje_o_programie(self, uklad):
         uklad.addWidget(StrongBodyLabel("O programie", self.strona_ustawien))
         karta_o_prog = CardWidget(self.strona_ustawien)
         ukl_o_prog = QHBoxLayout(karta_o_prog)
@@ -1778,9 +1802,6 @@ class OknoGlowne(FluentWidget):
         kol_o_prog.addLayout(wiersz_akt_app)
         ukl_o_prog.addLayout(kol_o_prog, 1)
         uklad.addWidget(karta_o_prog)
-
-        self._odswiez_styl_wersji()
-        uklad.addStretch(1)
 
     # --- Synchronizacja ustawień i motywu ---
 
