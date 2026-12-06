@@ -1,7 +1,7 @@
 import os
 import threading
 
-from PySide6.QtCore import QDate, QEvent, QPoint, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QDate, QEvent, QLocale, QPoint, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
@@ -1022,6 +1022,11 @@ class WyborDatyPicker(CalendarPicker):
     zresetowano = Signal()
 
     DOMYSLNY_TEKST = "Data audycji"
+    DNI_TYGODNIA_PL = ("Pn", "Wt", "Śr", "Cz", "Pt", "So", "Nd")
+    MIESIACE_SKROTY_PL = (
+        "Sty", "Lut", "Mar", "Kwi", "Maj", "Cze",
+        "Lip", "Sie", "Wrz", "Paź", "Lis", "Gru",
+    )
 
     def __init__(self, parent=None, kompaktowy=False):
         super().__init__(parent)
@@ -1070,14 +1075,42 @@ class WyborDatyPicker(CalendarPicker):
             return self.date.toString("yyyy.MM.dd")
         return None
 
-    def _showCalendarView(self):
+    def _spolszcz_widok_kalendarza(self, view):
+        polski = QLocale(QLocale.Language.Polish, QLocale.Country.Poland)
+        for widget in (view, view.dayView, view.monthView, view.yearView):
+            widget.setLocale(polski)
+        view.dayView._updateTitle()
+
+        day_scroll = view.dayView.scrollView
+        day_scroll.weekDays = list(self.DNI_TYGODNIA_PL)
+        for idx, nazwa in enumerate(self.DNI_TYGODNIA_PL):
+            element = day_scroll.weekDayLayout.itemAt(idx)
+            if element is not None and element.widget() is not None:
+                element.widget().setText(nazwa)
+
+        month_scroll = view.monthView.scrollView
+        month_scroll.months = list(self.MIESIACE_SKROTY_PL)
+        for idx in range(month_scroll.count()):
+            pozycja = month_scroll.item(idx)
+            if pozycja is not None:
+                pozycja.setText(self.MIESIACE_SKROTY_PL[idx % 12])
+
+        for widok in (view.dayView, view.monthView, view.yearView):
+            widok.resetButton.setToolTip("Przywróć automatyczną datę")
+
+    def _utworz_widok_kalendarza(self):
         view = CalendarView(self.window())
+        self._spolszcz_widok_kalendarza(view)
         view.setResetEnabled(self.isRestEnabled())
         view.resetted.connect(self.reset)
         view.dateChanged.connect(self._onDateChanged)
 
         if self.date.isValid():
             view.setDate(self.date)
+        return view
+
+    def _showCalendarView(self):
+        view = self._utworz_widok_kalendarza()
 
         rozmiar = view.sizeHint()
         x = int(self.width() / 2 - rozmiar.width() / 2)

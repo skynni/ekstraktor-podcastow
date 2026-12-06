@@ -45,6 +45,28 @@ class TestGuiOknoGlowne(unittest.TestCase):
                 ), mock.patch.object(okno, "_pokaz_blad_okno") as m_err:
                     self.assertFalse(okno._zapisz_bedy_bezpiecznie())
                     m_err.assert_called_once()
+
+                widok_kal = okno.picker_daty._utworz_widok_kalendarza()
+                try:
+                    day_layout = widok_kal.dayView.scrollView.weekDayLayout
+                    dni = [
+                        day_layout.itemAt(i).widget().text()
+                        for i in range(day_layout.count())
+                    ]
+                    self.assertEqual(dni, ["Pn", "Wt", "Śr", "Cz", "Pt", "So", "Nd"])
+                    miesiace = [
+                        widok_kal.monthView.scrollView.item(i).text() for i in range(12)
+                    ]
+                    self.assertEqual(
+                        miesiace,
+                        ["Sty", "Lut", "Mar", "Kwi", "Maj", "Cze", "Lip", "Sie", "Wrz", "Paź", "Lis", "Gru"],
+                    )
+                finally:
+                    widok_kal.close()
+
+                okno._ustaw_folder_wyjsciowy(self._ep.DOMYSLNY_FOLDER_WYJSCIOWY, zapisz=False)
+                self.assertEqual(okno._folder_wyjsciowy, "./Podcasty")
+                self.assertEqual(okno.karta_ust_wyjscie.contentLabel.text(), "./Podcasty")
             finally:
                 okno.close()
 
