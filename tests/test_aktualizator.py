@@ -39,8 +39,10 @@ class TestAktualizator(unittest.TestCase):
             os.makedirs(os.path.join(app_dir, "_internal"))
             os.makedirs(os.path.join(app_dir, "nagrania"))
             os.makedirs(os.path.join(app_dir, "Podcasty"))
+            os.makedirs(os.path.join(app_dir, "Bedy"))
             os.makedirs(os.path.join(app_dir, "wyniki"))
             os.makedirs(os.path.join(staging, "_internal"))
+            os.makedirs(os.path.join(staging, "Bedy"))
 
             with open(os.path.join(app_dir, aktualizator.NAZWA_EXE_APLIKACJI), "wb") as f:
                 f.write(b"OLD_EXE")
@@ -48,6 +50,8 @@ class TestAktualizator(unittest.TestCase):
                 f.write('{"motyw": "dark"}')
             with open(os.path.join(app_dir, "prywatny_bed.mp3"), "wb") as f:
                 f.write(b"USER_BED")
+            with open(os.path.join(app_dir, "Bedy", "wlasny_bed.mp3"), "wb") as f:
+                f.write(b"USER_BED_IN_DIR")
             with open(os.path.join(app_dir, "Podcasty", "nowy_podcast.mp3"), "wb") as f:
                 f.write(b"PODCAST_NEW")
             with open(os.path.join(app_dir, "wyniki", "podcast.mp3"), "wb") as f:
@@ -55,6 +59,8 @@ class TestAktualizator(unittest.TestCase):
 
             with open(os.path.join(staging, aktualizator.NAZWA_EXE_APLIKACJI), "wb") as f:
                 f.write(b"NEW_EXE")
+            with open(os.path.join(staging, "Bedy", "BED Poranek.mp3"), "wb") as f:
+                f.write(b"DEFAULT_BED_NEW")
             with open(os.path.join(staging, "ustawienia_ui.json"), "w", encoding="utf-8") as f:
                 f.write('{"motyw": "light"}')
 
@@ -68,6 +74,8 @@ class TestAktualizator(unittest.TestCase):
             with open(os.path.join(app_dir, "ustawienia_ui.json"), "r", encoding="utf-8") as f:
                 self.assertEqual(f.read(), '{"motyw": "dark"}')
             self.assertTrue(os.path.isfile(os.path.join(app_dir, "prywatny_bed.mp3")))
+            self.assertTrue(os.path.isfile(os.path.join(app_dir, "Bedy", "wlasny_bed.mp3")))
+            self.assertTrue(os.path.isfile(os.path.join(app_dir, "Bedy", "BED Poranek.mp3")))
             self.assertTrue(os.path.isfile(os.path.join(app_dir, "Podcasty", "nowy_podcast.mp3")))
             self.assertTrue(os.path.isfile(os.path.join(app_dir, "wyniki", "podcast.mp3")))
 

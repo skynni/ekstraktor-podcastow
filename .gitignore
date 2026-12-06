@@ -18,6 +18,11 @@ wyniki/
 bedy_uzytkownika.json
 ustawienia_ui.json
 
+# Własne bedy skopiowane lokalnie do folderu Bedy/ (domyślne dwa pliki pozostają w repo)
+Bedy/*
+!Bedy/BED Livingroom.mp3
+!Bedy/BED Poranek.mp3
+
 # Artefakty budowania i gotowe paczki portable (do publikacji w GitHub Releases)
 build/
 dist/

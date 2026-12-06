@@ -1,4 +1,5 @@
 import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -67,6 +68,33 @@ class TestGuiOknoGlowne(unittest.TestCase):
                 okno._ustaw_folder_wyjsciowy(self._ep.DOMYSLNY_FOLDER_WYJSCIOWY, zapisz=False)
                 self.assertEqual(okno._folder_wyjsciowy, "./Podcasty")
                 self.assertEqual(okno.karta_ust_wyjscie.contentLabel.text(), "./Podcasty")
+
+                import audio_engine as ae
+
+                with tempfile.TemporaryDirectory() as td:
+                    kat_app = os.path.join(td, "app")
+                    kat_bedy = os.path.join(kat_app, "Bedy")
+                    plik_konf = os.path.join(kat_app, "bedy_uzytkownika.json")
+                    os.makedirs(kat_app)
+                    plik_zrodlo = os.path.join(td, "moj_nowy.mp3")
+                    with open(plik_zrodlo, "wb") as f:
+                        f.write(b"TEST_BED_MP3")
+
+                    with mock.patch.object(ae, "KATALOG_SKRYPTU", kat_app), mock.patch.object(
+                        ae, "KATALOG_BEDOW", kat_bedy
+                    ), mock.patch.object(ae, "PLIK_KONFIGURACJI", plik_konf), mock.patch.object(
+                        self._ep, "PLIK_KONFIGURACJI", plik_konf
+                    ), mock.patch.object(okno, "_pokaz_sukces"):
+                        okno.edit_nowy_bed_nazwa.setText("Audycja testowa")
+                        okno.edit_nowy_bed_sufiks.setText("_TST")
+                        okno.edit_nowy_bed_plik.setText(plik_zrodlo)
+                        okno.dodaj_wlasnego_beda()
+
+                        self.assertEqual(okno.bedy["Audycja testowa"]["plik"], "Bedy/moj_nowy.mp3")
+                        os.remove(plik_zrodlo)
+                        self.assertTrue(
+                            os.path.isfile(ae.sciezka_zapisanego_beda(okno.bedy, "Audycja testowa"))
+                        )
             finally:
                 okno.close()
 

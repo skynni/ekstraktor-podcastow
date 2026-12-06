@@ -76,6 +76,7 @@ from audio_engine import (
     DOMYSLNE_SKROTY,
     ETYKIETY_SKROTOW,
     KATALOG_SKRYPTU,
+    NAZWA_FOLDERU_BEDY,
     PLIK_KONFIGURACJI,
     QT_FILTR_AUDIO,
     QT_FILTR_WEJSCIE,
@@ -93,6 +94,7 @@ from audio_engine import (
     otworz_url,
     rozwiaz_sciezke_folderu,
     sciezka_zapisanego_beda,
+    skopiuj_bed_do_folderu_programu,
     unikalna_sciezka_wyjsciowa,
     utworz_projekt_reaper,
     waliduj_pliki_wejsciowe,
@@ -1732,7 +1734,7 @@ class OknoGlowne(FluentWidget):
             "Resetuj",
             FluentIcon.DELETE,
             "Reset do ustawień fabrycznych",
-            "Usuwa zapisane własne bedy, czyści kolejkę i przywraca domyślne parametry",
+            "Czyści listę własnych bedów, kolejkę i przywraca domyślne parametry (bez usuwania plików audio)",
             grupa_sys,
         )
         self.karta_ust_reset.clicked.connect(self.resetuj_ustawienia)
@@ -2275,7 +2277,12 @@ class OknoGlowne(FluentWidget):
         for wiersz, (nazwa, info) in enumerate(self.bedy.items()):
             jest_domyslny = bool(info.get("domyslne", False))
             sciezka = sciezka_zapisanego_beda(self.bedy, nazwa)
-            plik_tekst = info["plik"] if jest_domyslny else sciezka
+            if jest_domyslny:
+                plik_tekst = f"{NAZWA_FOLDERU_BEDY}/{info['plik']}"
+            elif not os.path.isabs(info["plik"]):
+                plik_tekst = info["plik"]
+            else:
+                plik_tekst = sciezka
             if not os.path.isfile(sciezka):
                 plik_tekst = f"[BRAK] {plik_tekst}"
 
@@ -2380,8 +2387,17 @@ class OknoGlowne(FluentWidget):
             if not zgoda:
                 return
 
+        try:
+            sciezka_zapisana = skopiuj_bed_do_folderu_programu(sciezka)
+        except OSError as e:
+            self._pokaz_blad_okno(
+                "Błąd kopiowania pliku beda",
+                f"Nie udało się skopiować pliku audio do folderu '{NAZWA_FOLDERU_BEDY}':\n{e}",
+            )
+            return
+
         poprzedni = self.bedy.get(nazwa)
-        self.bedy[nazwa] = {"plik": sciezka, "sufiks": sufiks, "domyslne": False}
+        self.bedy[nazwa] = {"plik": sciezka_zapisana, "sufiks": sufiks, "domyslne": False}
         if not self._zapisz_bedy_bezpiecznie():
             if poprzedni is None:
                 del self.bedy[nazwa]
@@ -2393,7 +2409,10 @@ class OknoGlowne(FluentWidget):
         self.edit_nowy_bed_nazwa.clear()
         self.edit_nowy_bed_sufiks.clear()
         self.edit_nowy_bed_plik.clear()
-        self._pokaz_sukces("Zapisano beda", f"Dodano podkład '{nazwa}'.")
+        self._pokaz_sukces(
+            "Zapisano beda",
+            f"Dodano podkład '{nazwa}' (zapisano w folderze {NAZWA_FOLDERU_BEDY}).",
+        )
 
     def usun_wlasnego_beda(self, nazwa):
         if not self._sprawdz_czy_wolno_edytowac("usunięciem własnego beda"):

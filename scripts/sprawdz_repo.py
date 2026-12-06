@@ -26,6 +26,7 @@ KATALOGI_POMIJANE = {
     "release",
     "nagrania",
     "Podcasty",
+    "Bedy",
     "wyniki",
     "_update_staging",
 }

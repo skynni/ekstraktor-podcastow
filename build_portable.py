@@ -124,12 +124,16 @@ def skopiuj_zasoby_portable():
     if not KATALOG_DIST.is_dir():
         raise FileNotFoundError(f"Nie znaleziono katalogu wynikowego: {KATALOG_DIST}")
 
-    # 1. Domyślne pliki bedów i ikona obok pliku .exe
+    # 1. Domyślne pliki bedów w folderze Bedy/ oraz ikona obok pliku .exe
+    katalog_bedow_dist = KATALOG_DIST / "Bedy"
+    katalog_bedow_dist.mkdir(exist_ok=True)
     for nazwa in DOMYSLNE_PLIKI_BEDOW:
-        zrodlo = KATALOG_PROJEKTU / nazwa
+        zrodlo = KATALOG_PROJEKTU / "Bedy" / nazwa
+        if not zrodlo.is_file():
+            zrodlo = KATALOG_PROJEKTU / nazwa
         if zrodlo.is_file():
-            shutil.copy2(zrodlo, KATALOG_DIST / nazwa)
-            print(f"Skopiowano bed: {nazwa}")
+            shutil.copy2(zrodlo, katalog_bedow_dist / nazwa)
+            print(f"Skopiowano bed do Bedy/: {nazwa}")
     if IKONA_APLIKACJI.is_file():
         shutil.copy2(IKONA_APLIKACJI, KATALOG_DIST / IKONA_APLIKACJI.name)
         print(f"Skopiowano ikonę: {IKONA_APLIKACJI.name}")

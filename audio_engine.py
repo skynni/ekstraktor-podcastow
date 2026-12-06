@@ -194,6 +194,8 @@ QT_FILTR_WEJSCIE = (
 )
 
 ZNAKI_NIEDOZWOLONE_PLIKU = re.compile(r'[\\/:*?"<>|]')
+NAZWA_FOLDERU_BEDY = "Bedy"
+KATALOG_BEDOW = os.path.join(KATALOG_SKRYPTU, NAZWA_FOLDERU_BEDY)
 NAZWA_FOLDERU_PODCASTY = "Podcasty"
 DOMYSLNY_FOLDER_WEJSCIOWY = os.path.join(KATALOG_SKRYPTU, "nagrania")
 DOMYSLNY_FOLDER_WYJSCIOWY = f"./{NAZWA_FOLDERU_PODCASTY}"
@@ -347,11 +349,65 @@ def zapisz_bedy_do_pliku(bedy):
         json.dump(do_zapisu, f, ensure_ascii=False, indent=2)
 
 
+def _czy_identyczne_pliki(sciezka_a, sciezka_b):
+    try:
+        if os.path.getsize(sciezka_a) != os.path.getsize(sciezka_b):
+            return False
+        sha_a = hashlib.sha256()
+        sha_b = hashlib.sha256()
+        with open(sciezka_a, "rb") as fa, open(sciezka_b, "rb") as fb:
+            while True:
+                blok_a = fa.read(256 * 1024)
+                blok_b = fb.read(256 * 1024)
+                if not blok_a and not blok_b:
+                    break
+                sha_a.update(blok_a)
+                sha_b.update(blok_b)
+        return sha_a.digest() == sha_b.digest()
+    except OSError:
+        return False
+
+
+def skopiuj_bed_do_folderu_programu(sciezka_zrodlowa):
+    """Kopiuje plik audio beda do folderu Bedy/ i zwraca ścieżkę względną (np. 'Bedy/plik.mp3')."""
+    if not sciezka_zrodlowa or not os.path.isfile(sciezka_zrodlowa):
+        raise FileNotFoundError(f"Nie znaleziono pliku beda: {sciezka_zrodlowa}")
+
+    os.makedirs(KATALOG_BEDOW, exist_ok=True)
+    zrodlo_abs = os.path.abspath(sciezka_zrodlowa)
+    katalog_bedow_abs = os.path.abspath(KATALOG_BEDOW)
+    nazwa_oryg = os.path.basename(zrodlo_abs)
+
+    if os.path.normcase(os.path.dirname(zrodlo_abs)) == os.path.normcase(katalog_bedow_abs):
+        return f"{NAZWA_FOLDERU_BEDY}/{nazwa_oryg}"
+
+    baza, rozsz = os.path.splitext(nazwa_oryg)
+    cel = os.path.join(katalog_bedow_abs, nazwa_oryg)
+    licznik = 2
+    while os.path.exists(cel):
+        if os.path.isfile(cel) and _czy_identyczne_pliki(zrodlo_abs, cel):
+            return f"{NAZWA_FOLDERU_BEDY}/{os.path.basename(cel)}"
+        cel = os.path.join(katalog_bedow_abs, f"{baza}_{licznik}{rozsz}")
+        licznik += 1
+
+    shutil.copy2(zrodlo_abs, cel)
+    return f"{NAZWA_FOLDERU_BEDY}/{os.path.basename(cel)}"
+
+
 def sciezka_zapisanego_beda(bedy, nazwa_beda):
     info = bedy[nazwa_beda]
+    plik = info["plik"]
     if info.get("domyslne", False):
-        return os.path.join(KATALOG_SKRYPTU, info["plik"])
-    return info["plik"]
+        w_folderze_bedy = os.path.join(KATALOG_BEDOW, plik)
+        if os.path.isfile(w_folderze_bedy):
+            return w_folderze_bedy
+        starsza = os.path.join(KATALOG_SKRYPTU, plik)
+        if os.path.isfile(starsza):
+            return starsza
+        return w_folderze_bedy
+    if os.path.isabs(plik):
+        return os.path.normpath(plik)
+    return rozwiaz_sciezke_folderu(plik)
 
 
 def znajdz_ikone_aplikacji():

@@ -15,8 +15,12 @@ ELEMENTY_UZYTKOWNIKA = {
     "bedy_uzytkownika.json",
     "nagrania",
     "Podcasty",
+    "Bedy",
     "wyniki",
 }
+
+# Foldery chronione przed usunięciem, do których aktualizator bezpiecznie dogrywa domyślne pliki nowej wersji
+KATALOGI_SCALANE_Z_STAGING = {"Bedy"}
 
 # Standardowe elementy wersji portable (dodatkowo usuwane są odpowiedniki z _update_staging)
 DOMYSLNE_ELEMENTY_APLIKACJI = {
@@ -128,7 +132,15 @@ def _skopiuj_element(zrodlo, cel):
     if os.path.isdir(zrodlo):
         shutil.copytree(zrodlo, cel, dirs_exist_ok=True)
     else:
+        os.makedirs(os.path.dirname(cel), exist_ok=True)
         shutil.copy2(zrodlo, cel)
+
+
+def _scal_katalog_ze_staging(zrodlo_kat, cel_kat):
+    """Kopiuje domyślne pliki z katalogu w stagingu bez usuwania plików użytkownika w cel_kat."""
+    os.makedirs(cel_kat, exist_ok=True)
+    for nazwa in sorted(os.listdir(zrodlo_kat)):
+        _skopiuj_element(os.path.join(zrodlo_kat, nazwa), os.path.join(cel_kat, nazwa))
 
 
 def _czy_wyglada_jak_folder_portable(katalog):
@@ -211,11 +223,16 @@ def zastosuj_aktualizacje_z_staging(
             for nazwa in os.listdir(staging_abs)
             if nazwa not in ELEMENTY_UZYTKOWNIKA and nazwa != NAZWA_FOLDERU_STAGING
         ]
+        katalogi_scalane = [
+            nazwa
+            for nazwa in sorted(KATALOGI_SCALANE_Z_STAGING)
+            if os.path.isdir(os.path.join(staging_abs, nazwa))
+        ]
         do_usuniecia = (DOMYSLNE_ELEMENTY_APLIKACJI | set(wpisy_staging)) - ELEMENTY_UZYTKOWNIKA
         do_usuniecia.discard(NAZWA_FOLDERU_STAGING)
 
         _sprawdz_wolne_miejsce_na_aktualizacje(
-            staging_abs, docelowy_abs, wpisy_staging, do_usuniecia
+            staging_abs, docelowy_abs, wpisy_staging + katalogi_scalane, do_usuniecia
         )
 
         for nazwa in sorted(do_usuniecia):
@@ -225,6 +242,12 @@ def zastosuj_aktualizacje_z_staging(
 
         for nazwa in sorted(wpisy_staging):
             _skopiuj_element(
+                os.path.join(staging_abs, nazwa),
+                os.path.join(docelowy_abs, nazwa),
+            )
+
+        for nazwa in katalogi_scalane:
+            _scal_katalog_ze_staging(
                 os.path.join(staging_abs, nazwa),
                 os.path.join(docelowy_abs, nazwa),
             )

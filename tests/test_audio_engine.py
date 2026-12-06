@@ -210,6 +210,55 @@ class TestAudioEngine(unittest.TestCase):
                 ust_wlasny = ae.wczytaj_ustawienia_ui()
             self.assertEqual(ust_wlasny["folder_wyjsciowy"], os.path.normpath(wlasny_folder))
 
+    def test_kopiowanie_bedow_do_folderu_i_kolizje_nazw(self):
+        # Domyślne bedy istnieją fizycznie w folderze Bedy/ repozytorium
+        for nazwa in ae.DOMYSLNE_BEDY:
+            sciezka_dom = ae.sciezka_zapisanego_beda(ae.DOMYSLNE_BEDY, nazwa)
+            self.assertTrue(os.path.isfile(sciezka_dom), f"Brak domyślnego beda: {sciezka_dom}")
+
+        with tempfile.TemporaryDirectory() as td:
+            katalog_app = os.path.join(td, "app")
+            katalog_bedow = os.path.join(katalog_app, "Bedy")
+            katalog_zew = os.path.join(td, "pobrane")
+            os.makedirs(katalog_zew)
+
+            zrodlo1 = os.path.join(katalog_zew, "wieczor.mp3")
+            with open(zrodlo1, "wb") as f:
+                f.write(b"BED_CONTENT_A")
+
+            with mock.patch.object(ae, "KATALOG_SKRYPTU", katalog_app), mock.patch.object(
+                ae, "KATALOG_BEDOW", katalog_bedow
+            ):
+                rel1 = ae.skopiuj_bed_do_folderu_programu(zrodlo1)
+                self.assertEqual(rel1, "Bedy/wieczor.mp3")
+
+                # Po usunięciu oryginału kopia w Bedy/ nadal działa
+                os.remove(zrodlo1)
+                bedy = {"Wieczór": {"plik": rel1, "sufiks": "_WIE", "domyslne": False}}
+                rozw1 = ae.sciezka_zapisanego_beda(bedy, "Wieczór")
+                self.assertTrue(os.path.isfile(rozw1))
+
+                # Ponowne dodanie pliku już leżącego w Bedy/ nie robi duplikatu
+                self.assertEqual(ae.skopiuj_bed_do_folderu_programu(rozw1), "Bedy/wieczor.mp3")
+
+                # Ponowne dodanie identycznego pliku z zewnątrz nie tworzy _2
+                zrodlo1_kopia = os.path.join(katalog_zew, "wieczor.mp3")
+                with open(zrodlo1_kopia, "wb") as f:
+                    f.write(b"BED_CONTENT_A")
+                self.assertEqual(
+                    ae.skopiuj_bed_do_folderu_programu(zrodlo1_kopia), "Bedy/wieczor.mp3"
+                )
+
+                # Inny plik o tej samej nazwie dostaje bezpieczny sufiks _2 bez nadpisania
+                with open(zrodlo1_kopia, "wb") as f:
+                    f.write(b"BED_CONTENT_B_DIFFERENT")
+                rel2 = ae.skopiuj_bed_do_folderu_programu(zrodlo1_kopia)
+                self.assertEqual(rel2, "Bedy/wieczor_2.mp3")
+                with open(os.path.join(katalog_bedow, "wieczor.mp3"), "rb") as f:
+                    self.assertEqual(f.read(), b"BED_CONTENT_A")
+                with open(os.path.join(katalog_bedow, "wieczor_2.mp3"), "rb") as f:
+                    self.assertEqual(f.read(), b"BED_CONTENT_B_DIFFERENT")
+
 
 if __name__ == "__main__":
     unittest.main()
