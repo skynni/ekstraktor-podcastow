@@ -12,7 +12,7 @@ Program okienkowy dla Windows (PySide6 + Fluent Design), który wycina wypowiedz
 - Generowanie projektu REAPER (`.rpp`) na żądanie przyciskiem "Popraw w Reaper", z markerami wejść i odwołaniami do oryginalnych plików źródłowych.
 - Postęp analizy w dymku w rogu okna z procentem ukończenia i możliwością przerwania w trakcie pracy. Po zakończeniu program miga na pasku zadań, a w oknie podsumowania dwuklik na pliku uruchamia jego odsłuch; na dolnym pasku jest też przycisk szybkiego otwarcia folderu wyników.
 - Edytowalne skróty klawiszowe w Ustawieniach z blokadą duplikatów, skrótów systemowych i kombinacji kolidujących z polskimi znakami (`AltGr`).
-- Sprawdzanie w tle, czy na GitHubie pojawiła się nowsza wersja. Program niczego sam nie pobiera ani nie nadpisuje, tylko pokazuje powiadomienie z przyciskiem prowadzącym do wydania.
+- Sprawdzanie aktualizacji z GitHuba oraz pobieranie i automatyczna podmiana wersji portable bezpośrednio w aplikacji (z weryfikacją sumy kontrolnej `SHA256SUMS.txt`, zachowaniem danych użytkownika i ręcznym fallbackiem w folderze `_update_staging`).
 
 ## Jak działa detekcja
 
@@ -74,13 +74,16 @@ Skróty można zmienić lub wyłączyć w Ustawieniach w sekcji "Skróty klawisz
 
 | Plik | Opis |
 | --- | --- |
-| `Ekstraktor_podcastow.py` | Główne okno aplikacji (`OknoGlowne`), nawigacja, obsługa analizy, kolejki i ustawień |
-| `audio_engine.py` | Silnik DSP niezależny od GUI, obsługa ZIP, generowanie `.rpp`, konfiguracja i sprawdzanie aktualizacji |
+| `Ekstraktor_podcastow.py` | Główne okno aplikacji (`OknoGlowne`), nawigacja, obsługa analizy, kolejki, aktualizacji i ustawień |
+| `audio_engine.py` | Silnik DSP niezależny od GUI, obsługa ZIP, generowanie `.rpp`, konfiguracja i pobieranie aktualizacji |
+| `aktualizator.py` | Lekki moduł podmiany wersji portable (`_update_staging`) bez zewnętrznych zależności i bez skryptów `.bat` |
 | `ui_widgets.py` | Komponenty PySide6/Fluent (Drag & Drop, wybór daty, skróty klawiszowe, dialogi, wątki robocze) |
 | `build_portable.py` | Skrypt budowania paczki portable w PyInstaller |
+| `GLOSSARY.md` | Słownik pojęć domenowych projektu |
+| `docs/adr/` | Decyzje architektoniczne (ADR) projektu |
 | `requirements.txt` | Zależności Pythona |
 | `app_icon.ico` | Ikona aplikacji w kilku rozdzielczościach |
-| `.github/workflows/release.yml` | Workflow GitHub Actions do budowania wydań portable |
+| `.github/workflows/release.yml` | Workflow GitHub Actions do budowania i weryfikacji wydań portable |
 
 ### Pliki tworzone lokalnie (ignorowane przez Git)
 
