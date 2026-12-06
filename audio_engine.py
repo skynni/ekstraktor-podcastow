@@ -13,6 +13,7 @@ import warnings
 import subprocess
 import webbrowser
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -656,11 +657,16 @@ def _oblicz_cechy_segmentera_z_pcm(probki_int16, sr_zrodlo, czy_przerwano_fn=Non
     sig16 = _wyciagnij_mono_16k_z_pcm(probki_int16, sr_zrodlo, czy_przerwano_fn=czy_przerwano_fn)
     if czy_przerwano_fn is not None and czy_przerwano_fn():
         raise AnalizaPrzerwana("Analiza została przerwana przez użytkownika.")
+    if len(sig16) < 400:
+        return None, None, 0
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore", message="divide by zero encountered in log", category=RuntimeWarning
         )
         _, loge, _, mspec = _ina_segmenter.mfcc(sig16, get_mspec=True)
+
+    if len(loge) == 0 or len(mspec) == 0:
+        return None, None, 0
 
     difflen = 0
     if len(loge) < 68:
@@ -707,34 +713,6 @@ def _wyciagnij_wycinek_mid_side(probki_int16, sr_zrodlo, start_sek, stop_sek, sr
         side = _resampluj_sygnal((l_ch - r_ch) * skala, sr_zrodlo, sr_cel)
         return mid, side, True
     mid = _resampluj_sygnal(sl[:, 0].astype(np.float32) * np.float32(1.0 / 32768.0), sr_zrodlo, sr_cel)
-    return mid, None, False
-
-
-def _dekoduj_pcm_16bit(audio):
-    audio_16 = audio if audio.sample_width == 2 else audio.set_sample_width(2)
-    probki = np.frombuffer(audio_16.raw_data, dtype=np.int16).astype(np.float32) / 32768.0
-    if audio_16.channels >= 2:
-        probki = probki.reshape(-1, audio_16.channels)
-    return probki, audio_16.channels, audio_16.frame_rate
-
-
-def sygnal_z_audiosegment(audio, sr=SR, side=True):
-    probki, kanaly, sr_zrodlo = _dekoduj_pcm_16bit(audio)
-    if kanaly >= 2:
-        sygnal = (probki[:, 0] - probki[:, 1]) if side else np.mean(probki, axis=1)
-    else:
-        sygnal = probki
-    return _resampluj_sygnal(sygnal, sr_zrodlo, sr)
-
-
-def sygnaly_mid_side_z_audiosegment(audio, sr=SR):
-    probki, kanaly, sr_zrodlo = _dekoduj_pcm_16bit(audio)
-    if kanaly >= 2:
-        mid = _resampluj_sygnal(0.5 * (probki[:, 0] + probki[:, 1]), sr_zrodlo, sr)
-        side = _resampluj_sygnal(0.5 * (probki[:, 0] - probki[:, 1]), sr_zrodlo, sr)
-        return mid, side, True
-
-    mid = _resampluj_sygnal(probki, sr_zrodlo, sr)
     return mid, None, False
 
 
@@ -797,7 +775,7 @@ def _znajdz_plik_ffmpeg():
 
 
 def _eksportuj_pcm_do_mp3(fragmenty_pcm, sr, kanaly, sciezka_wyjsciowa, czy_przerwano_fn=None):
-    """Strumieniuje bufory int16 PCM bezpośrednio do ffmpeg (bez tymczasowego WAV na dysku)."""
+    """Strumieniuje bufory int16 PCM bezpośrednio do ffmpeg (bez tymczasowego WAV i bez deadlocka stderr)."""
     ffmpeg_bin = _znajdz_plik_ffmpeg()
     polecenie = [
         ffmpeg_bin,
@@ -820,44 +798,53 @@ def _eksportuj_pcm_do_mp3(fragmenty_pcm, sr, kanaly, sciezka_wyjsciowa, czy_prze
         POZIOM_KOMPRESJI_LAME,
         sciezka_wyjsciowa,
     ]
-    proc = subprocess.Popen(
-        polecenie,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    try:
-        for porcja in fragmenty_pcm:
-            if czy_przerwano_fn is not None and czy_przerwano_fn():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                raise AnalizaPrzerwana("Analiza została przerwana przez użytkownika.")
-            if porcja:
-                proc.stdin.write(porcja)
-        proc.stdin.close()
-        stderr_bajty = proc.stderr.read()
-        kod = proc.wait()
-        if kod != 0:
-            blad = stderr_bajty.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"Błąd eksportu MP3 (ffmpeg kod {kod}): {blad or 'nieznany błąd'}")
-    except BaseException:
+    with tempfile.TemporaryFile() as plik_stderr:
+        proc = subprocess.Popen(
+            polecenie,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=plik_stderr,
+        )
         try:
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.close()
-        except OSError:
-            pass
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        if os.path.isfile(sciezka_wyjsciowa):
+            for porcja in fragmenty_pcm:
+                if czy_przerwano_fn is not None and czy_przerwano_fn():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    raise AnalizaPrzerwana("Analiza została przerwana przez użytkownika.")
+                if porcja:
+                    try:
+                        proc.stdin.write(porcja)
+                    except BrokenPipeError:
+                        break
             try:
-                os.remove(sciezka_wyjsciowa)
+                proc.stdin.close()
             except OSError:
                 pass
-        raise
+            kod = proc.wait()
+            if kod != 0:
+                plik_stderr.seek(0)
+                blad = plik_stderr.read().decode("utf-8", errors="replace").strip()
+                raise RuntimeError(
+                    f"Błąd eksportu MP3 (ffmpeg kod {kod}): {blad or 'nieznany błąd'}"
+                )
+        except BaseException:
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if os.path.isfile(sciezka_wyjsciowa):
+                try:
+                    os.remove(sciezka_wyjsciowa)
+                except OSError:
+                    pass
+            raise
 
 
 def _normalizuj_ramki(macierz):
@@ -1222,11 +1209,21 @@ def _wykryj_wspolny_prefiks_zip(wpisy):
     return ""
 
 
+def _czy_bezpieczny_url_aktualizacji(url):
+    """Sprawdza, czy adres aktualizacji używa HTTPS i pochodzi z domeny GitHuba."""
+    if not isinstance(url, str) or not url.startswith("https://"):
+        return False
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return (
+        host == "github.com"
+        or host.endswith(".github.com")
+        or host == "githubusercontent.com"
+        or host.endswith(".githubusercontent.com")
+    )
+
+
 def _rozpakuj_paczke_aktualizacji(sciezka_zip, katalog_docelowy, pomin_dane_uzytkownika=True, czy_przerwano_fn=None):
     """Bezpiecznie rozpakowuje archiwum portable ZIP z ochroną zip-slip i pominięciem danych użytkownika."""
-    if os.path.isdir(katalog_docelowy):
-        shutil.rmtree(katalog_docelowy)
-    os.makedirs(katalog_docelowy, exist_ok=True)
     docelowy_abs = os.path.abspath(katalog_docelowy)
 
     with zipfile.ZipFile(sciezka_zip, "r") as zf:
@@ -1235,10 +1232,9 @@ def _rozpakuj_paczke_aktualizacji(sciezka_zip, katalog_docelowy, pomin_dane_uzyt
             raise ValueError("Pobrane archiwum aktualizacji jest puste.")
         prefiks = _wykryj_wspolny_prefiks_zip(wpisy)
 
+        # Najpierw zweryfikuj wszystkie ścieżki zanim usuniemy ewentualny poprzedni katalog staging
+        plan = []
         for info in wpisy:
-            if czy_przerwano_fn is not None and czy_przerwano_fn():
-                raise AnalizaPrzerwana("Przerwano rozpakowywanie aktualizacji.")
-
             oryg = info.filename.replace("\\", "/")
             if oryg.startswith("/") or any(c == ".." or ":" in c for c in oryg.split("/")):
                 raise ValueError(f"Niebezpieczna ścieżka w archiwum: {info.filename}")
@@ -1260,7 +1256,15 @@ def _rozpakuj_paczke_aktualizacji(sciezka_zip, katalog_docelowy, pomin_dane_uzyt
             cel = os.path.abspath(os.path.join(docelowy_abs, *czesci))
             if os.path.commonpath([docelowy_abs, cel]) != docelowy_abs:
                 raise ValueError(f"Ścieżka poza katalogiem docelowym: {info.filename}")
+            plan.append((info, cel))
 
+        if os.path.isdir(docelowy_abs):
+            shutil.rmtree(docelowy_abs)
+        os.makedirs(docelowy_abs, exist_ok=True)
+
+        for info, cel in plan:
+            if czy_przerwano_fn is not None and czy_przerwano_fn():
+                raise AnalizaPrzerwana("Przerwano rozpakowywanie aktualizacji.")
             if info.is_dir():
                 os.makedirs(cel, exist_ok=True)
             else:
@@ -1282,8 +1286,10 @@ def pobierz_i_rozpakuj_aktualizacje(
     timeout=30.0,
 ):
     """Pobiera archiwum aktualizacji z GitHuba, weryfikuje SHA-256 i rozpakowuje do katalogu docelowego."""
-    if not isinstance(url_zip, str) or not url_zip.startswith("https://"):
+    if not _czy_bezpieczny_url_aktualizacji(url_zip):
         raise ValueError("Nieprawidłowy adres URL paczki aktualizacji.")
+    if url_sha256 and not _czy_bezpieczny_url_aktualizacji(url_sha256):
+        raise ValueError("Nieprawidłowy adres URL pliku SHA256SUMS.txt.")
 
     postep = postep_fn or (lambda _p, _t: None)
     status = status_fn or (lambda _s: None)
@@ -1295,6 +1301,7 @@ def pobierz_i_rozpakuj_aktualizacje(
 
     naglowki = {"User-Agent": f"Ekstraktor-podcastow/{WERSJA_APLIKACJI}"}
     sha256 = hashlib.sha256()
+    rozpoczeto_rozpakowanie = False
 
     try:
         status("Łączenie z GitHubem...")
@@ -1321,22 +1328,27 @@ def pobierz_i_rozpakuj_aktualizacje(
             raise AnalizaPrzerwana("Pobieranie aktualizacji zostało przerwane.")
 
         zweryfikowano_sha = False
-        if url_sha256 and url_sha256.startswith("https://"):
+        if url_sha256:
             status("Weryfikowanie sumy kontrolnej SHA-256...")
             req_sha = urllib.request.Request(url_sha256, headers=naglowki)
             with urllib.request.urlopen(req_sha, timeout=15.0) as resp_sha:
                 tresc_sha = resp_sha.read().decode("utf-8", errors="replace")
             oczekiwany_hash = parsuj_sha256sums(tresc_sha, nazwa_zip)
-            if oczekiwany_hash:
-                obliczony_hash = sha256.hexdigest().lower()
-                if obliczony_hash != oczekiwany_hash:
-                    raise ValueError(
-                        "Suma kontrolna SHA-256 pobranego archiwum nie zgadza się z SHA256SUMS.txt.\n"
-                        "Pobrany plik został usunięty ze względów bezpieczeństwa."
-                    )
-                zweryfikowano_sha = True
+            if not oczekiwany_hash:
+                raise ValueError(
+                    "Nie udało się odczytać poprawnej sumy kontrolnej z pliku SHA256SUMS.txt.\n"
+                    "Pobrany plik został usunięty ze względów bezpieczeństwa."
+                )
+            obliczony_hash = sha256.hexdigest().lower()
+            if obliczony_hash != oczekiwany_hash:
+                raise ValueError(
+                    "Suma kontrolna SHA-256 pobranego archiwum nie zgadza się z SHA256SUMS.txt.\n"
+                    "Pobrany plik został usunięty ze względów bezpieczeństwa."
+                )
+            zweryfikowano_sha = True
 
         status("Rozpakowywanie nowej wersji...")
+        rozpoczeto_rozpakowanie = True
         _rozpakuj_paczke_aktualizacji(
             sciezka_part,
             katalog_docelowy,
@@ -1357,7 +1369,7 @@ def pobierz_i_rozpakuj_aktualizacje(
             "zweryfikowano_sha256": zweryfikowano_sha,
         }
     except Exception:
-        if os.path.isdir(katalog_docelowy) and czy_in_place:
+        if rozpoczeto_rozpakowanie and os.path.isdir(katalog_docelowy) and czy_in_place:
             try:
                 shutil.rmtree(katalog_docelowy)
             except OSError:
@@ -1717,9 +1729,21 @@ def _wypakuj_pojedynczy_wpis_zip(sciezka_zip, nazwa_wpisu, katalog_docelowy, uzy
     uzyte_nazwy.add(bezpieczna.lower())
     cel = os.path.join(katalog_docelowy, bezpieczna)
 
-    with zipfile.ZipFile(sciezka_zip, "r") as zf:
-        with zf.open(nazwa_wpisu, "r") as zrodlo, open(cel, "wb") as wyjscie:
-            shutil.copyfileobj(zrodlo, wyjscie)
+    try:
+        with zipfile.ZipFile(sciezka_zip, "r") as zf:
+            info = zf.getinfo(nazwa_wpisu)
+            if os.path.isfile(cel) and os.path.getsize(cel) == info.file_size:
+                return os.path.abspath(cel)
+            with zf.open(info, "r") as zrodlo, open(cel, "wb") as wyjscie:
+                shutil.copyfileobj(zrodlo, wyjscie)
+    except zipfile.BadZipFile as e:
+        raise ValueError(
+            f"Archiwum źródłowe '{os.path.basename(sciezka_zip)}' jest uszkodzone."
+        ) from e
+    except KeyError as e:
+        raise FileNotFoundError(
+            f"W archiwum '{os.path.basename(sciezka_zip)}' brakuje pliku '{nazwa_wpisu}'."
+        ) from e
 
     return os.path.abspath(cel)
 
@@ -1987,6 +2011,8 @@ class SilnikAudio:
     def _segmentuj_z_cech(self, mspec, loge, difflen, czy_przerwano_fn=None, stride=STRIDE_SEGMENTERA):
         """Szybka segmentacja AI: widok okien bez kopiowania, skompilowany graf @tf.function i krok 80 ms."""
         self._sprawdz_przerwanie(czy_przerwano_fn)
+        if mspec is None or loge is None or len(loge) == 0 or not np.any(np.isfinite(loge)):
+            return []
         vad = getattr(self.seg, "vad", None)
         if vad is None or getattr(self.seg, "detect_gender", False):
             return self.seg.segment_feats(mspec, loge, difflen, 0)
@@ -2001,6 +2027,8 @@ class SilnikAudio:
         w = 68
         base_step = 2
         n_frames, h = mspec_vad.shape
+        if n_frames < w:
+            return []
         n_raw = ((n_frames - w) // base_step) + 1
         lpad = w // (2 * base_step)
         rpad = w // (2 * base_step) - 1 + (n_frames % 2)
