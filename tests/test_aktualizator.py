@@ -38,6 +38,7 @@ class TestAktualizator(unittest.TestCase):
             staging = os.path.join(app_dir, aktualizator.NAZWA_FOLDERU_STAGING)
             os.makedirs(os.path.join(app_dir, "_internal"))
             os.makedirs(os.path.join(app_dir, "nagrania"))
+            os.makedirs(os.path.join(app_dir, "Podcasty"))
             os.makedirs(os.path.join(app_dir, "wyniki"))
             os.makedirs(os.path.join(staging, "_internal"))
 
@@ -47,6 +48,8 @@ class TestAktualizator(unittest.TestCase):
                 f.write('{"motyw": "dark"}')
             with open(os.path.join(app_dir, "prywatny_bed.mp3"), "wb") as f:
                 f.write(b"USER_BED")
+            with open(os.path.join(app_dir, "Podcasty", "nowy_podcast.mp3"), "wb") as f:
+                f.write(b"PODCAST_NEW")
             with open(os.path.join(app_dir, "wyniki", "podcast.mp3"), "wb") as f:
                 f.write(b"PODCAST")
 
@@ -65,6 +68,7 @@ class TestAktualizator(unittest.TestCase):
             with open(os.path.join(app_dir, "ustawienia_ui.json"), "r", encoding="utf-8") as f:
                 self.assertEqual(f.read(), '{"motyw": "dark"}')
             self.assertTrue(os.path.isfile(os.path.join(app_dir, "prywatny_bed.mp3")))
+            self.assertTrue(os.path.isfile(os.path.join(app_dir, "Podcasty", "nowy_podcast.mp3")))
             self.assertTrue(os.path.isfile(os.path.join(app_dir, "wyniki", "podcast.mp3")))
 
     def test_odrzuca_niekompletny_staging_bez_exe(self):

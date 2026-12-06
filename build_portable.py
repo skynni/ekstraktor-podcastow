@@ -134,9 +134,9 @@ def skopiuj_zasoby_portable():
         shutil.copy2(IKONA_APLIKACJI, KATALOG_DIST / IKONA_APLIKACJI.name)
         print(f"Skopiowano ikonę: {IKONA_APLIKACJI.name}")
 
-    # 2. Puste foldery robocze nagrania/ i wyniki/
+    # 2. Puste foldery robocze nagrania/ i Podcasty/
     (KATALOG_DIST / "nagrania").mkdir(exist_ok=True)
-    (KATALOG_DIST / "wyniki").mkdir(exist_ok=True)
+    (KATALOG_DIST / "Podcasty").mkdir(exist_ok=True)
 
     # 3. Dołączenie ffmpeg.exe i ffprobe.exe (dla działania bez instalacji FFmpeg)
     katalog_bin = KATALOG_DIST / "bin"
@@ -174,7 +174,7 @@ def skopiuj_zasoby_portable():
         "   albo przeciagnij bezposrednio na okno aplikacji (Drag & Drop).\n"
         "4. Mozesz analizowac pojedyncze pasmo albo przelaczyc aplikacje w tryb kolejki\n"
         "   z oddzielnym bedem i data audycji dla kazdej pozycji.\n"
-        "5. Gotowe pliki MP3 zapisuja sie w folderze wyjsciowym (domyslnie 'wyniki',\n"
+        "5. Gotowe pliki MP3 zapisuja sie w folderze wyjsciowym (domyslnie './Podcasty',\n"
         "   mozna go zmienic w Ustawieniach). Po analizie mozesz tez wygenerowac projekt\n"
         "   REAPER (.rpp) przyciskiem 'Popraw w Reaper'.\n\n"
         "Uwaga: Nie przenos samego pliku .exe bez folderow '_internal' i 'bin'.\n"

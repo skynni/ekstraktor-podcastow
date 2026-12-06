@@ -11,6 +11,7 @@ __pycache__/
 # Foldery robocze z wejściowymi nagraniami i wygenerowanymi wynikami
 # (usuń te dwie linie, jeśli chcesz wysyłać ich zawartość na GitHuba)
 nagrania/
+Podcasty/
 wyniki/
 
 # Lokalna konfiguracja własnych bedów i ustawień UI (zawiera lokalne ścieżki/motyw)

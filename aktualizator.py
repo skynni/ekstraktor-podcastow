@@ -14,6 +14,7 @@ ELEMENTY_UZYTKOWNIKA = {
     "ustawienia_ui.json",
     "bedy_uzytkownika.json",
     "nagrania",
+    "Podcasty",
     "wyniki",
 }
 

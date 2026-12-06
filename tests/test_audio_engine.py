@@ -1,5 +1,6 @@
 import hashlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -183,6 +184,31 @@ class TestAudioEngine(unittest.TestCase):
             self.assertIn("<REAPER_PROJECT", tresc_rpp)
             self.assertIn("LENGTH 12.500000", tresc_rpp)
             self.assertIn("SOFFS 10.000000", tresc_rpp)
+
+    def test_domyslny_folder_wyjsciowy_wzgledny_i_migracja(self):
+        self.assertEqual(ae.DOMYSLNY_FOLDER_WYJSCIOWY, "./Podcasty")
+        oczekiwana_abs = os.path.normpath(os.path.join(ae.KATALOG_SKRYPTU, "Podcasty"))
+        self.assertEqual(ae.rozwiaz_sciezke_folderu("./Podcasty"), oczekiwana_abs)
+        self.assertEqual(ae.normalizuj_sciezke_wyjsciowa(oczekiwana_abs), "./Podcasty")
+        self.assertEqual(ae.normalizuj_sciezke_wyjsciowa("Podcasty"), "./Podcasty")
+
+        with tempfile.TemporaryDirectory() as td:
+            plik_ust = os.path.join(td, "ustawienia_ui.json")
+            stary_domyslny = os.path.join(ae.KATALOG_SKRYPTU, "wyniki")
+            with open(plik_ust, "w", encoding="utf-8") as f:
+                json.dump({"folder_wyjsciowy": stary_domyslny}, f)
+
+            with mock.patch.object(ae, "PLIK_USTAWIEN_UI", plik_ust):
+                ust = ae.wczytaj_ustawienia_ui()
+            self.assertEqual(ust["folder_wyjsciowy"], "./Podcasty")
+
+            wlasny_folder = os.path.join(td, "moje_audycje")
+            with open(plik_ust, "w", encoding="utf-8") as f:
+                json.dump({"folder_wyjsciowy": wlasny_folder}, f)
+
+            with mock.patch.object(ae, "PLIK_USTAWIEN_UI", plik_ust):
+                ust_wlasny = ae.wczytaj_ustawienia_ui()
+            self.assertEqual(ust_wlasny["folder_wyjsciowy"], os.path.normpath(wlasny_folder))
 
 
 if __name__ == "__main__":

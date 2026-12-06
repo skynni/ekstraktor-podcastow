@@ -89,4 +89,4 @@ Skróty można zmienić lub wyłączyć w Ustawieniach w sekcji "Skróty klawisz
 
 - `ustawienia_ui.json`: zapisany motyw, folder wyjściowy, ostatni folder wejściowy, ostatni bed, parametry detekcji i własne skróty klawiszowe.
 - `bedy_uzytkownika.json`: lista zapisanych własnych bedów.
-- `nagrania/` i `wyniki/`: domyślne foldery robocze.
+- `nagrania/` i `Podcasty/`: domyślne foldery robocze.

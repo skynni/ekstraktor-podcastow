@@ -85,11 +85,13 @@ from audio_engine import (
     czy_dostepny_ffmpeg,
     formatuj_skrot_do_wyswietlenia,
     formatuj_wybrane_pliki,
+    normalizuj_sciezke_wyjsciowa,
     normalizuj_skrot,
     odmien_pliki,
     otworz_folder,
     otworz_plik,
     otworz_url,
+    rozwiaz_sciezke_folderu,
     sciezka_zapisanego_beda,
     unikalna_sciezka_wyjsciowa,
     utworz_projekt_reaper,
@@ -1875,7 +1877,7 @@ class OknoGlowne(FluentWidget):
             self._pokaz_blad_toast("Nie można otworzyć pliku", str(e))
 
     def otworz_folder_wynikow(self):
-        cel = self._folder_wyjsciowy or DOMYSLNY_FOLDER_WYJSCIOWY
+        cel = rozwiaz_sciezke_folderu(self._folder_wyjsciowy, DOMYSLNY_FOLDER_WYJSCIOWY)
         self._otworz_folder_bezpiecznie(cel)
 
     def _zapisz_folder_wejsciowy_z_pola(self):
@@ -1931,7 +1933,7 @@ class OknoGlowne(FluentWidget):
             self._synchronizacja_ustawien = False
 
     def _ustaw_folder_wyjsciowy(self, sciezka, zapisz=True):
-        self._folder_wyjsciowy = os.path.normpath(sciezka.strip()) if sciezka.strip() else ""
+        self._folder_wyjsciowy = normalizuj_sciezke_wyjsciowa(sciezka)
         if hasattr(self, "karta_ust_wyjscie"):
             self.karta_ust_wyjscie.setContent(self._folder_wyjsciowy or "(nie wybrano)")
         if zapisz:
@@ -2207,7 +2209,7 @@ class OknoGlowne(FluentWidget):
     def wybierz_folder_wyjsciowy(self):
         if self.przetwarzanie_aktywne:
             return
-        poczatkowy = self._katalog_poczatkowy([self._folder_wyjsciowy])
+        poczatkowy = self._katalog_poczatkowy([rozwiaz_sciezke_folderu(self._folder_wyjsciowy)])
         sciezka = QFileDialog.getExistingDirectory(self, "Wybierz folder do zapisu wyników", poczatkowy)
         if sciezka:
             self._ustaw_folder_wyjsciowy(sciezka)

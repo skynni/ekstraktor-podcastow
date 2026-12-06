@@ -14,6 +14,6 @@ Komputery redakcyjne działają pod Windows (często bez uprawnień administrato
 
 ## Consequences
 
-- Skróty w systemie Windows i wszystkie Dane użytkownika (`ustawienia_ui.json`, `bedy_uzytkownika.json`, `nagrania/`, `wyniki/` oraz prywatne pliki w katalogu programu) pozostają na miejscu po każdej aktualizacji.
+- Skróty w systemie Windows i wszystkie Dane użytkownika (`ustawienia_ui.json`, `bedy_uzytkownika.json`, `nagrania/`, `Podcasty/`, starszy `wyniki/` oraz prywatne pliki w katalogu programu) pozostają na miejscu po każdej aktualizacji.
 - Wczesna obsługa flag `--zastosuj-aktualizacje` i `--posprzataj-aktualizacje` na początku `Ekstraktor_podcastow.py` musi pozostać przed ciężkimi importami GUI/ML, aby proces pomocniczy działał szybko i nie ładował niepotrzebnych DLL.
 - Paczka portable ma większy rozmiar (kilkaset MB przez TensorFlow, PySide6 i FFmpeg), ale działa od razu po rozpakowaniu i bez dostępu do internetu.

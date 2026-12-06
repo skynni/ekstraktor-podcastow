@@ -194,10 +194,42 @@ QT_FILTR_WEJSCIE = (
 )
 
 ZNAKI_NIEDOZWOLONE_PLIKU = re.compile(r'[\\/:*?"<>|]')
+NAZWA_FOLDERU_PODCASTY = "Podcasty"
 DOMYSLNY_FOLDER_WEJSCIOWY = os.path.join(KATALOG_SKRYPTU, "nagrania")
-DOMYSLNY_FOLDER_WYJSCIOWY = os.path.join(KATALOG_SKRYPTU, "wyniki")
+DOMYSLNY_FOLDER_WYJSCIOWY = f"./{NAZWA_FOLDERU_PODCASTY}"
 PLIK_KONFIGURACJI = os.path.join(KATALOG_SKRYPTU, "bedy_uzytkownika.json")
 PLIK_USTAWIEN_UI = os.path.join(KATALOG_SKRYPTU, "ustawienia_ui.json")
+
+
+def rozwiaz_sciezke_folderu(sciezka, domyslna=None):
+    """Rozwiązuje ścieżkę folderu; ścieżki względne odnosi zawsze do KATALOG_SKRYPTU."""
+    surowa = (sciezka or "").strip()
+    if not surowa:
+        surowa = (domyslna or "").strip()
+    if not surowa:
+        return ""
+    if os.path.isabs(surowa):
+        return os.path.normpath(surowa)
+    return os.path.normpath(os.path.join(KATALOG_SKRYPTU, surowa))
+
+
+def normalizuj_sciezke_wyjsciowa(sciezka):
+    """Normalizuje zapisywaną ścieżkę folderu wyjściowego, zachowując formę względną ./Podcasty."""
+    surowa = (sciezka or "").strip()
+    if not surowa:
+        return ""
+    rozwiazana = rozwiaz_sciezke_folderu(surowa)
+    domyslna_abs = rozwiaz_sciezke_folderu(DOMYSLNY_FOLDER_WYJSCIOWY)
+    if os.path.normcase(rozwiazana) == os.path.normcase(domyslna_abs):
+        return DOMYSLNY_FOLDER_WYJSCIOWY
+    if not os.path.isabs(surowa):
+        wzgledna = os.path.normpath(surowa).replace("\\", "/")
+        if wzgledna in (".", ""):
+            return "./"
+        if not wzgledna.startswith(("./", "../")):
+            wzgledna = f"./{wzgledna}"
+        return wzgledna
+    return rozwiazana
 
 OPIS_PARAMETROW_DETEKCJI = [
     (
@@ -509,7 +541,17 @@ def wczytaj_ustawienia_ui():
             return domyslne
         if dane.get("motyw") in ("auto", "light", "dark"):
             domyslne["motyw"] = dane["motyw"]
-        for klucz_kat in ("folder_wyjsciowy", "folder_wejsciowy", "ostatni_katalog"):
+        stary_domyslny_wy = os.path.normcase(
+            os.path.normpath(os.path.join(KATALOG_SKRYPTU, "wyniki"))
+        )
+        wart_wy = dane.get("folder_wyjsciowy")
+        if isinstance(wart_wy, str) and wart_wy.strip():
+            rozw_wy = rozwiaz_sciezke_folderu(wart_wy)
+            if os.path.normcase(rozw_wy) == stary_domyslny_wy:
+                domyslne["folder_wyjsciowy"] = DOMYSLNY_FOLDER_WYJSCIOWY
+            else:
+                domyslne["folder_wyjsciowy"] = normalizuj_sciezke_wyjsciowa(wart_wy)
+        for klucz_kat in ("folder_wejsciowy", "ostatni_katalog"):
             wart = dane.get(klucz_kat)
             if isinstance(wart, str) and wart.strip():
                 domyslne[klucz_kat] = os.path.normpath(wart.strip())
@@ -1040,13 +1082,14 @@ def scal_fragmenty_bez_beda(dopasowane_fragmenty):
 
 
 def otworz_folder(sciezka):
-    os.makedirs(sciezka, exist_ok=True)
+    cel = rozwiaz_sciezke_folderu(sciezka)
+    os.makedirs(cel, exist_ok=True)
     if sys.platform == "win32":
-        os.startfile(sciezka)
+        os.startfile(cel)
     elif sys.platform == "darwin":
-        subprocess.Popen(["open", sciezka])
+        subprocess.Popen(["open", cel])
     else:
-        subprocess.Popen(["xdg-open", sciezka])
+        subprocess.Popen(["xdg-open", cel])
 
 
 def otworz_plik(sciezka):
@@ -1567,15 +1610,16 @@ def formatuj_wybrane_pliki(pliki):
 
 def unikalna_sciezka_wyjsciowa(folder_wy, data_pliku, sufiks, zajete_sciezki=None):
     zajete = zajete_sciezki if zajete_sciezki is not None else set()
+    katalog_wy = rozwiaz_sciezke_folderu(folder_wy)
     podstawa = f"{data_pliku}{sufiks}"
-    sciezka = os.path.join(folder_wy, f"{podstawa}.mp3")
+    sciezka = os.path.join(katalog_wy, f"{podstawa}.mp3")
     abs_sciezka = os.path.abspath(sciezka)
     if abs_sciezka not in zajete and not os.path.exists(abs_sciezka):
         return sciezka
 
     licznik = 2
     while True:
-        kandydat = os.path.join(folder_wy, f"{podstawa}_{licznik}.mp3")
+        kandydat = os.path.join(katalog_wy, f"{podstawa}_{licznik}.mp3")
         abs_kandydat = os.path.abspath(kandydat)
         if abs_kandydat not in zajete and not os.path.exists(abs_kandydat):
             return kandydat
@@ -2532,6 +2576,7 @@ class SilnikAudio:
         status = status_fn or (lambda _s: None)
 
         self._sprawdz_przerwanie(czy_przerwano_fn)
+        folder_wy = rozwiaz_sciezke_folderu(folder_wy, DOMYSLNY_FOLDER_WYJSCIOWY)
         os.makedirs(folder_wy, exist_ok=True)
 
         if wybrane_pliki is not None:
@@ -2721,6 +2766,7 @@ class SilnikAudio:
         status_poz = status_pozycji_fn or (lambda _i, _s: None)
 
         self._sprawdz_przerwanie(czy_przerwano_fn)
+        folder_wy = rozwiaz_sciezke_folderu(folder_wy, DOMYSLNY_FOLDER_WYJSCIOWY)
         os.makedirs(folder_wy, exist_ok=True)
         self.zapewnij_segmenter(loguj_fn=loguj, status_fn=status)
         self._sprawdz_przerwanie(czy_przerwano_fn)
