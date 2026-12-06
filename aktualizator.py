@@ -156,6 +156,37 @@ def _rozmiar_sciezki_bajty(sciezka):
     return suma
 
 
+def _sprawdz_warunki_aktualizacji(staging_abs, docelowy_abs):
+    if staging_abs == docelowy_abs:
+        raise RuntimeError("Katalog tymczasowy jest taki sam jak katalog docelowy.")
+    if not _czy_wyglada_jak_folder_portable(staging_abs):
+        raise RuntimeError(
+            f"Folder '{NAZWA_FOLDERU_STAGING}' nie zawiera pełnej paczki aplikacji."
+        )
+    if not _czy_wyglada_jak_folder_portable(docelowy_abs):
+        raise RuntimeError("Katalog docelowy nie wygląda jak instalacja portable aplikacji.")
+
+
+def _sprawdz_wolne_miejsce_na_aktualizacje(staging_abs, docelowy_abs, wpisy_staging, do_usuniecia):
+    rozmiar_nowych = sum(
+        _rozmiar_sciezki_bajty(os.path.join(staging_abs, nazwa)) for nazwa in wpisy_staging
+    )
+    rozmiar_starych = sum(
+        _rozmiar_sciezki_bajty(os.path.join(docelowy_abs, nazwa)) for nazwa in do_usuniecia
+    )
+    margines_bezp = 50 * 1024 * 1024
+    try:
+        wolne_bajty = shutil.disk_usage(docelowy_abs).free
+    except OSError:
+        return
+    if (wolne_bajty + rozmiar_starych) < (rozmiar_nowych + margines_bezp):
+        brakuje_mb = ((rozmiar_nowych + margines_bezp) - (wolne_bajty + rozmiar_starych)) / (1024 * 1024)
+        raise RuntimeError(
+            f"Za mało wolnego miejsca na dysku (brakuje ok. {brakuje_mb:.0f} MB). "
+            "Zwolnij miejsce i spróbuj ponownie."
+        )
+
+
 def zastosuj_aktualizacje_z_staging(
     katalog_staging,
     katalog_docelowy,
@@ -172,14 +203,7 @@ def zastosuj_aktualizacje_z_staging(
         time.sleep(0.35)
 
     try:
-        if staging_abs == docelowy_abs:
-            raise RuntimeError("Katalog tymczasowy jest taki sam jak katalog docelowy.")
-        if not _czy_wyglada_jak_folder_portable(staging_abs):
-            raise RuntimeError(
-                f"Folder '{NAZWA_FOLDERU_STAGING}' nie zawiera pełnej paczki aplikacji."
-            )
-        if not _czy_wyglada_jak_folder_portable(docelowy_abs):
-            raise RuntimeError("Katalog docelowy nie wygląda jak instalacja portable aplikacji.")
+        _sprawdz_warunki_aktualizacji(staging_abs, docelowy_abs)
 
         wpisy_staging = [
             nazwa
@@ -189,24 +213,9 @@ def zastosuj_aktualizacje_z_staging(
         do_usuniecia = (DOMYSLNE_ELEMENTY_APLIKACJI | set(wpisy_staging)) - ELEMENTY_UZYTKOWNIKA
         do_usuniecia.discard(NAZWA_FOLDERU_STAGING)
 
-        # Sprawdź wolne miejsce przed usunięciem starej wersji (uwzględniając odzyskane miejsce)
-        rozmiar_nowych = sum(
-            _rozmiar_sciezki_bajty(os.path.join(staging_abs, nazwa)) for nazwa in wpisy_staging
+        _sprawdz_wolne_miejsce_na_aktualizacje(
+            staging_abs, docelowy_abs, wpisy_staging, do_usuniecia
         )
-        rozmiar_starych = sum(
-            _rozmiar_sciezki_bajty(os.path.join(docelowy_abs, nazwa)) for nazwa in do_usuniecia
-        )
-        margines_bezp = 50 * 1024 * 1024
-        try:
-            wolne_bajty = shutil.disk_usage(docelowy_abs).free
-        except OSError:
-            wolne_bajty = None
-        if wolne_bajty is not None and (wolne_bajty + rozmiar_starych) < (rozmiar_nowych + margines_bezp):
-            brakuje_mb = ((rozmiar_nowych + margines_bezp) - (wolne_bajty + rozmiar_starych)) / (1024 * 1024)
-            raise RuntimeError(
-                f"Za mało wolnego miejsca na dysku (brakuje ok. {brakuje_mb:.0f} MB). "
-                "Zwolnij miejsce i spróbuj ponownie."
-            )
 
         for nazwa in sorted(do_usuniecia):
             sciezka_stara = os.path.join(docelowy_abs, nazwa)
