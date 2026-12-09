@@ -79,10 +79,14 @@ from audio_engine import (
     PLIK_KONFIGURACJI,
     QT_FILTR_AUDIO,
     QT_FILTR_WEJSCIE,
+    ROZSZERZENIA_AUDIO,
     ROZSZERZENIA_WEJSCIOWE,
     SilnikAudio,
     WERSJA_APLIKACJI,
+    ZAREZERWOWANE_NAZWY_BEDOW,
     czy_dostepny_ffmpeg,
+    czy_plik_beda_mozna_usunac,
+    czy_plik_w_folderze_bedow,
     formatuj_skrot_do_wyswietlenia,
     formatuj_wybrane_pliki,
     normalizuj_sciezke_wyjsciowa,
@@ -112,6 +116,7 @@ from ui_widgets import (
     DymekPostepuAnalizy,
     KartaSkrotowKlawiszowych,
     KartaZUpuszczaniem,
+    OknoEdycjiBedaDialog,
     OknoEdycjiPozycjiKolejkiDialog,
     OknoGotowejAktualizacjiDialog,
     OknoParametrowDialog,
@@ -1611,7 +1616,26 @@ class OknoGlowne(FluentWidget):
     def _zbuduj_sekcje_bedow_w_ustawieniach(self, uklad):
         uklad.addWidget(StrongBodyLabel("Zarządzanie bedami", self.strona_ustawien))
 
-        karta_dodaj = CardWidget(self.strona_ustawien)
+        komunikat_folder_beda = (
+            "Przeciągnij pojedynczy plik audio (MP3, WAV, FLAC, OGG lub M4A) zamiast folderu."
+        )
+        komunikat_format_beda = "Plik beda musi być plikiem audio: MP3, WAV, FLAC, OGG lub M4A."
+        self.karta_dodaj_beda = KartaZUpuszczaniem(
+            on_pliki=self._ustaw_plik_nowego_beda_z_drop,
+            on_folder=None,
+            on_blad=self._pokaz_blad_toast,
+            tekst_zachety="Przeciągnij tutaj plik audio beda",
+            tekst_aktywny="Puść tutaj, aby wybrać plik beda",
+            tekst_pomocniczy="Obsługiwane formaty: MP3, WAV, FLAC, OGG, M4A",
+            on_drag_enter_okno=self._anuluj_ukrycie_overlay,
+            on_drag_leave_okno=self._zaplanuj_ukrycie_overlay,
+            on_drop_zakonczony=self._ukryj_wszystkie_overlaye,
+            rozszerzenia=ROZSZERZENIA_AUDIO,
+            komunikat_folder=komunikat_folder_beda,
+            komunikat_format=komunikat_format_beda,
+            parent=self.strona_ustawien,
+        )
+        karta_dodaj = self.karta_dodaj_beda
         ukl_dodaj = QVBoxLayout(karta_dodaj)
         ukl_dodaj.setContentsMargins(18, 14, 18, 14)
         ukl_dodaj.setSpacing(10)
@@ -1624,23 +1648,44 @@ class OknoGlowne(FluentWidget):
 
         siatka.addWidget(BodyLabel("Nazwa beda:", karta_dodaj), 0, 0)
         self.edit_nowy_bed_nazwa = LineEdit(karta_dodaj)
+        self.edit_nowy_bed_nazwa.setAcceptDrops(False)
         self.edit_nowy_bed_nazwa.setPlaceholderText("np. Pasmo wieczorne")
         siatka.addWidget(self.edit_nowy_bed_nazwa, 0, 1)
 
         siatka.addWidget(BodyLabel("Sufiks nazwy pliku:", karta_dodaj), 0, 2)
         self.edit_nowy_bed_sufiks = LineEdit(karta_dodaj)
+        self.edit_nowy_bed_sufiks.setAcceptDrops(False)
         self.edit_nowy_bed_sufiks.setPlaceholderText("np. _WIE")
         self.edit_nowy_bed_sufiks.setFixedWidth(130)
         siatka.addWidget(self.edit_nowy_bed_sufiks, 0, 3)
 
-        siatka.addWidget(BodyLabel("Plik audio beda:", karta_dodaj), 1, 0)
+        self.drop_nowy_bed_plik = DropZoneWidget(
+            "Przeciągnij tutaj plik audio beda",
+            "Albo kliknij, aby wybrać plik (MP3, WAV, FLAC, OGG, M4A).",
+            akceptuj_foldery=False,
+            rozszerzenia=ROZSZERZENIA_AUDIO,
+            komunikat_folder=komunikat_folder_beda,
+            komunikat_format=komunikat_format_beda,
+            parent=karta_dodaj,
+        )
+        self.drop_nowy_bed_plik.setMinimumHeight(74)
+        self.drop_nowy_bed_plik.pliki_upuszczone.connect(self._ustaw_plik_nowego_beda_z_drop)
+        self.drop_nowy_bed_plik.blad_upuszczenia.connect(self._pokaz_blad_toast)
+        self.drop_nowy_bed_plik.kliknieto.connect(self._wybierz_plik_nowego_beda)
+        siatka.addWidget(self.drop_nowy_bed_plik, 1, 0, 1, 4)
+
+        siatka.addWidget(BodyLabel("Plik audio beda:", karta_dodaj), 2, 0)
         self.edit_nowy_bed_plik = LineEdit(karta_dodaj)
-        self.edit_nowy_bed_plik.setPlaceholderText("Wybierz plik MP3, WAV, FLAC, OGG lub M4A...")
-        siatka.addWidget(self.edit_nowy_bed_plik, 1, 1, 1, 2)
+        self.edit_nowy_bed_plik.setAcceptDrops(False)
+        self.edit_nowy_bed_plik.setPlaceholderText(
+            "Wybierz lub przeciągnij plik MP3, WAV, FLAC, OGG lub M4A..."
+        )
+        self.edit_nowy_bed_plik.textChanged.connect(self._odswiez_drop_nowego_beda)
+        siatka.addWidget(self.edit_nowy_bed_plik, 2, 1, 1, 2)
 
         self.btn_nowy_bed_plik = PushButton(FluentIcon.FOLDER, "Wybierz plik...", karta_dodaj)
         self.btn_nowy_bed_plik.clicked.connect(self._wybierz_plik_nowego_beda)
-        siatka.addWidget(self.btn_nowy_bed_plik, 1, 3)
+        siatka.addWidget(self.btn_nowy_bed_plik, 2, 3)
         ukl_dodaj.addLayout(siatka)
 
         wiersz_zapisz = QHBoxLayout()
@@ -1678,7 +1723,8 @@ class OknoGlowne(FluentWidget):
         self.tabela_bedow.setColumnWidth(0, 185)
         self.tabela_bedow.setColumnWidth(1, 90)
         self.tabela_bedow.setColumnWidth(3, 90)
-        self.tabela_bedow.setColumnWidth(4, 84)
+        self.tabela_bedow.setColumnWidth(4, 112)
+        self.tabela_bedow.itemDoubleClicked.connect(self._przy_dwukliku_tabeli_bedow)
 
         ukl_lista.addWidget(self.tabela_bedow)
         uklad.addWidget(karta_lista)
@@ -1827,10 +1873,14 @@ class OknoGlowne(FluentWidget):
         setTheme(mapa.get(klucz_motywu, Theme.AUTO))
         if hasattr(self, "drop_std_pliki"):
             self.drop_std_pliki.odswiez_styl()
+        if hasattr(self, "drop_nowy_bed_plik"):
+            self.drop_nowy_bed_plik.odswiez_styl()
         if hasattr(self, "karta_std_zrodlo"):
             self.karta_std_zrodlo.odswiez_styl_overlay()
         if hasattr(self, "karta_kol_form"):
             self.karta_kol_form.odswiez_styl_overlay()
+        if hasattr(self, "karta_dodaj_beda"):
+            self.karta_dodaj_beda.odswiez_styl_overlay()
         if hasattr(self, "sw_tryb_kolejki"):
             self._odswiez_etykiety_trybu(self.sw_tryb_kolejki.isChecked())
         if hasattr(self, "lbl_wersja_badge"):
@@ -2252,9 +2302,15 @@ class OknoGlowne(FluentWidget):
             self._zapisz_ustawienia_trwale()
         self._odswiez_podglad_nazwy_kol()
 
-    def odswiez_liste_bedow(self, zaznacz_nazwe=None):
+    def odswiez_liste_bedow(self, zaznacz_nazwe=None, zamien_nazwe=None):
         poprz_std = zaznacz_nazwe or self.combo_std_bed.currentText()
         poprz_kol = zaznacz_nazwe or self.combo_kol_bed.currentText()
+        if zamien_nazwe is not None:
+            stara_nazwa, nowa_nazwa = zamien_nazwe
+            if poprz_std == stara_nazwa:
+                poprz_std = nowa_nazwa
+            if poprz_kol == stara_nazwa:
+                poprz_kol = nowa_nazwa
         nazwy = list(self.bedy.keys())
         domyslny = DOMYSLNY_BED if DOMYSLNY_BED in self.bedy else (nazwy[0] if nazwy else "")
 
@@ -2310,6 +2366,12 @@ class OknoGlowne(FluentWidget):
             ukl.addWidget(btn_odsluchaj)
 
             if not jest_domyslny:
+                btn_edytuj = TransparentToolButton(FluentIcon.EDIT, kontener)
+                btn_edytuj.setFixedSize(28, 28)
+                btn_edytuj.setToolTip(f"Edytuj beda '{nazwa}'")
+                btn_edytuj.clicked.connect(lambda _checked=False, n=nazwa: self.edytuj_wlasnego_beda(n))
+                ukl.addWidget(btn_edytuj)
+
                 btn_usun = TransparentToolButton(FluentIcon.DELETE, kontener)
                 btn_usun.setFixedSize(28, 28)
                 btn_usun.setToolTip(f"Usuń beda '{nazwa}'")
@@ -2317,6 +2379,16 @@ class OknoGlowne(FluentWidget):
                 ukl.addWidget(btn_usun)
 
             self.tabela_bedow.setCellWidget(wiersz, 4, kontener)
+
+    def _przy_dwukliku_tabeli_bedow(self, item):
+        if item is None:
+            return
+        nazwa_item = self.tabela_bedow.item(item.row(), 0)
+        if nazwa_item is None:
+            return
+        nazwa = nazwa_item.text()
+        if nazwa in self.bedy and not self.bedy[nazwa].get("domyslne", False):
+            self.edytuj_wlasnego_beda(nazwa)
 
     def odsluchaj_beda(self, nazwa):
         if nazwa not in self.bedy:
@@ -2346,9 +2418,49 @@ class OknoGlowne(FluentWidget):
             return False
         return True
 
+    def _odswiez_drop_nowego_beda(self, tekst=None):
+        if not hasattr(self, "drop_nowy_bed_plik"):
+            return
+        sciezka = (tekst if tekst is not None else self.edit_nowy_bed_plik.text()).strip()
+        if sciezka:
+            self.drop_nowy_bed_plik.ustaw_tekst(
+                f"Wybrany plik beda: {os.path.basename(sciezka)}",
+                "Kliknij lub przeciągnij inny plik audio, aby go podmienić.",
+            )
+        else:
+            self.drop_nowy_bed_plik.ustaw_tekst(
+                "Przeciągnij tutaj plik audio beda",
+                "Albo kliknij, aby wybrać plik (MP3, WAV, FLAC, OGG, M4A).",
+            )
+
+    def _ustaw_plik_nowego_beda_z_drop(self, pliki, pominiete=0):
+        if not self._sprawdz_czy_wolno_edytowac("wyborem pliku nowego beda"):
+            return
+        if not pliki:
+            return
+        wybrany = os.path.normpath(pliki[0])
+        self.edit_nowy_bed_plik.setText(wybrany)
+        if len(pliki) > 1:
+            self._pokaz_info(
+                "Wybrano pierwszy plik beda",
+                f"Ustawiono '{os.path.basename(wybrany)}' (bed może mieć tylko jeden plik audio).",
+            )
+        elif pominiete > 0:
+            self._pokaz_sukces(
+                "Wybrano plik beda",
+                f"Ustawiono '{os.path.basename(wybrany)}' "
+                f"(pominięto {odmien_pliki(pominiete)} w nieobsługiwanym formacie).",
+            )
+        else:
+            self._pokaz_sukces("Wybrano plik beda", os.path.basename(wybrany))
+
     def _wybierz_plik_nowego_beda(self):
+        aktualny = self.edit_nowy_bed_plik.text().strip()
+        katalog_pocz = self._katalog_poczatkowy(
+            [os.path.dirname(aktualny) if aktualny else "", self.ostatni_katalog, KATALOG_SKRYPTU]
+        )
         sciezka, _ = QFileDialog.getOpenFileName(
-            self, "Wybierz plik z bedem", KATALOG_SKRYPTU, QT_FILTR_AUDIO
+            self, "Wybierz plik z bedem", katalog_pocz, QT_FILTR_AUDIO
         )
         if sciezka:
             self.edit_nowy_bed_plik.setText(os.path.normpath(sciezka))
@@ -2365,7 +2477,7 @@ class OknoGlowne(FluentWidget):
             self._pokaz_ostrzezenie("Brak nazwy", "Podaj nazwę dla nowego beda.")
             self.edit_nowy_bed_nazwa.setFocus()
             return
-        if nazwa in ("Custom", "Brak", "Brak beda") or nazwa in DOMYSLNE_BEDY:
+        if nazwa in ZAREZERWOWANE_NAZWY_BEDOW or nazwa in DOMYSLNE_BEDY:
             self._pokaz_ostrzezenie("Niedozwolona nazwa", "Ta nazwa jest zarezerwowana. Wybierz inną.")
             return
         if not sciezka or not os.path.isfile(sciezka):
@@ -2412,6 +2524,152 @@ class OknoGlowne(FluentWidget):
             "Zapisano beda",
             f"Dodano podkład '{nazwa}' (zapisano w folderze {NAZWA_FOLDERU_BEDY}).",
         )
+
+    def edytuj_wlasnego_beda(self, nazwa):
+        if not self._sprawdz_czy_wolno_edytowac("edycją własnego beda"):
+            return
+        if nazwa not in self.bedy or self.bedy[nazwa].get("domyslne", False):
+            return
+
+        stary_wpis = dict(self.bedy[nazwa])
+        stara_sciezka = sciezka_zapisanego_beda(self.bedy, nazwa)
+        stara_sciezka_abs = os.path.abspath(stara_sciezka)
+
+        dialog = OknoEdycjiBedaDialog(
+            nazwa=nazwa,
+            info=stary_wpis,
+            sciezka_pliku=stara_sciezka,
+            istniejace_nazwy=self.bedy.keys(),
+            ostatni_katalog=self.ostatni_katalog,
+            parent=self,
+        )
+        if not dialog.exec() or dialog.wynik is None:
+            return
+
+        nowa_nazwa = dialog.wynik["nazwa"]
+        nowy_sufiks = dialog.wynik["sufiks"]
+        nowa_sciezka_we_abs = os.path.abspath(dialog.wynik["sciezka_pliku"])
+
+        if not nowy_sufiks and stary_wpis.get("sufiks", ""):
+            zgoda = self._zapytaj_tak_nie(
+                "Brak sufiksu",
+                "Usunięto sufiks nazwy pliku.\nCzy na pewno chcesz zapisać własnego beda bez sufiksu?",
+                tekst_tak="Zapisz bez sufiksu",
+            )
+            if not zgoda:
+                return
+
+        czy_zmieniono_sciezke = os.path.normcase(nowa_sciezka_we_abs) != os.path.normcase(
+            stara_sciezka_abs
+        )
+        if czy_zmieniono_sciezke:
+            try:
+                sciezka_zapisana = skopiuj_bed_do_folderu_programu(nowa_sciezka_we_abs)
+            except OSError as e:
+                self._pokaz_blad_okno(
+                    "Błąd kopiowania pliku beda",
+                    f"Nie udało się skopiować pliku audio do folderu '{NAZWA_FOLDERU_BEDY}':\n{e}",
+                )
+                return
+            nowa_sciezka_abs = os.path.abspath(rozwiaz_sciezke_folderu(sciezka_zapisana))
+            plik_podmieniony = os.path.normcase(nowa_sciezka_abs) != os.path.normcase(
+                stara_sciezka_abs
+            )
+        else:
+            sciezka_zapisana = stary_wpis["plik"]
+            nowa_sciezka_abs = stara_sciezka_abs
+            plik_podmieniony = False
+
+        if (
+            nowa_nazwa == nazwa
+            and nowy_sufiks == stary_wpis.get("sufiks", "")
+            and sciezka_zapisana == stary_wpis["plik"]
+        ):
+            return
+
+        poprzednie_bedy = dict(self.bedy)
+        nowy_wpis = {"plik": sciezka_zapisana, "sufiks": nowy_sufiks, "domyslne": False}
+        nowe_bedy = {}
+        for klucz, wartosc in self.bedy.items():
+            if klucz == nazwa:
+                nowe_bedy[nowa_nazwa] = nowy_wpis
+            else:
+                nowe_bedy[klucz] = wartosc
+
+        self.bedy = nowe_bedy
+        if not self._zapisz_bedy_bezpiecznie():
+            self.bedy = poprzednie_bedy
+            return
+
+        if self._ostatni_bed == nazwa and nowa_nazwa != nazwa:
+            self._ostatni_bed = nowa_nazwa
+            self._zapisz_ustawienia_trwale()
+
+        zmieniono_kolejke = False
+        for poz in self.kolejka:
+            if poz.get("etykieta_beda") == nazwa:
+                poz["etykieta_beda"] = nowa_nazwa
+                poz["sciezka_bedu"] = nowa_sciezka_abs
+                poz["sufiks"] = nowy_sufiks
+                zmieniono_kolejke = True
+
+        self.odswiez_liste_bedow(zamien_nazwe=(nazwa, nowa_nazwa))
+        if zmieniono_kolejke:
+            self.odswiez_tabele_kolejki()
+
+        usuniety_stary_plik = False
+        stary_plik_wspoldzielony = False
+        if (
+            plik_podmieniony
+            and os.path.isfile(stara_sciezka_abs)
+            and czy_plik_w_folderze_bedow(stara_sciezka_abs)
+        ):
+            sciezki_w_kolejce = [
+                poz.get("sciezka_bedu")
+                for poz in self.kolejka
+                if poz.get("sciezka_bedu")
+            ]
+            if czy_plik_beda_mozna_usunac(
+                stara_sciezka_abs, self.bedy, sciezki_w_uzyciu=sciezki_w_kolejce
+            ):
+                nazwa_starego = os.path.basename(stara_sciezka_abs)
+                usunac = self._zapytaj_tak_nie(
+                    "Usunąć stary plik beda?",
+                    f"Plik audio beda '{nowa_nazwa}' został podmieniony.\n\n"
+                    f"Czy chcesz usunąć poprzedni plik audio z folderu {NAZWA_FOLDERU_BEDY}?\n"
+                    f"{nazwa_starego}",
+                    tekst_tak="Usuń stary plik",
+                    tekst_nie="Zostaw plik",
+                )
+                if usunac:
+                    try:
+                        os.remove(stara_sciezka_abs)
+                        usuniety_stary_plik = True
+                    except OSError as e:
+                        self._pokaz_ostrzezenie(
+                            "Nie usunięto starego pliku",
+                            f"Zmiany beda zostały zapisane, ale nie udało się usunąć pliku '{nazwa_starego}':\n{e}",
+                        )
+            else:
+                stary_plik_wspoldzielony = True
+
+        if usuniety_stary_plik:
+            komunikat = (
+                f"Zaktualizowano bed '{nowa_nazwa}' i usunięto poprzedni plik "
+                f"z folderu {NAZWA_FOLDERU_BEDY}."
+            )
+        elif stary_plik_wspoldzielony:
+            komunikat = (
+                f"Zaktualizowano bed '{nowa_nazwa}'. Poprzedni plik pozostał w folderze "
+                f"{NAZWA_FOLDERU_BEDY}, ponieważ korzysta z niego inny bed lub pozycja kolejki."
+            )
+        elif plik_podmieniony:
+            komunikat = (
+                f"Zaktualizowano bed '{nowa_nazwa}' (nowy plik zapisano w folderze {NAZWA_FOLDERU_BEDY})."
+            )
+        else:
+            komunikat = f"Zaktualizowano bed '{nowa_nazwa}'."
+        self._pokaz_sukces("Zaktualizowano beda", komunikat)
 
     def usun_wlasnego_beda(self, nazwa):
         if not self._sprawdz_czy_wolno_edytowac("usunięciem własnego beda"):
@@ -3047,6 +3305,7 @@ class OknoGlowne(FluentWidget):
             self.btn_wyczysc_date_kolejki,
             self.karta_std_zrodlo,
             self.karta_kol_form,
+            self.karta_dodaj_beda,
             self.seg_std_zrodlo,
             self.edit_std_folder,
             self.btn_std_folder,
@@ -3093,6 +3352,46 @@ class OknoGlowne(FluentWidget):
             except RuntimeError:
                 self.dymek_postepu = None
 
+    @staticmethod
+    def _sformatuj_komunikat_braku_wynikow(wynik):
+        liczba_bledow = int(wynik.get("liczba_bledow", 0))
+        liczba_brak_mowy = int(wynik.get("liczba_brak_mowy", 0))
+        uzyto_beda = bool(wynik.get("uzyto_beda", True))
+
+        if liczba_bledow > 0 and liczba_brak_mowy == 0:
+            return (
+                "Błąd przetwarzania kolejki",
+                "Nie utworzono żadnego podcastu",
+                f"Przetwarzanie kolejki zakończyło się bez utworzenia żadnego podcastu "
+                f"(liczba błędów: {liczba_bledow}).\n\n"
+                "Sprawdź szczegóły błędów w logach w Ustawieniach.",
+            )
+
+        if uzyto_beda:
+            tresc = (
+                "Nie utworzono żadnego podcastu, ponieważ nie rozpoznano mowy pod pasującym bedem.\n\n"
+                "Sprawdź, czy na pewno wybrano właściwego beda, albo spróbuj przeprowadzić "
+                "ekstrakcję w trybie bez beda."
+            )
+            if liczba_bledow > 0:
+                tresc += (
+                    f"\n\nDodatkowo wystąpiły błędy przetwarzania w części pozycji kolejki "
+                    f"({liczba_bledow}). Szczegóły znajdziesz w logach w Ustawieniach."
+                )
+            return ("Brak pasującej mowy", "Nie rozpoznano pasującej mowy", tresc)
+
+        tresc = (
+            "Nie utworzono żadnego podcastu, ponieważ nie rozpoznano mowy w wybranych "
+            "nagraniach źródłowych.\n\n"
+            "Sprawdź wybrane nagrania źródłowe albo spróbuj obniżyć Próg detekcji w Ustawieniach."
+        )
+        if liczba_bledow > 0:
+            tresc += (
+                f"\n\nDodatkowo wystąpiły błędy przetwarzania w części pozycji kolejki "
+                f"({liczba_bledow}). Szczegóły znajdziesz w logach w Ustawieniach."
+            )
+        return ("Nie rozpoznano mowy", "Nie rozpoznano mowy", tresc)
+
     def _po_zakonczeniu_pracy(self, wynik):
         self.przetwarzanie_aktywne = False
         self._przerywanie_w_toku = False
@@ -3101,6 +3400,22 @@ class OknoGlowne(FluentWidget):
         self._odswiez_podglad_nazwy_kol()
 
         zapisane = wynik.get("zapisane_pliki", [])
+        if not zapisane:
+            tytul_dymka, tytul_okna, tresc_okna = self._sformatuj_komunikat_braku_wynikow(wynik)
+            if self.dymek_postepu is not None:
+                try:
+                    self.dymek_postepu.zakoncz_przerwaniem(
+                        tytul_dymka,
+                        "Nie utworzono żadnego podcastu.",
+                    )
+                except RuntimeError:
+                    pass
+                self.dymek_postepu = None
+
+            QApplication.alert(self, 0)
+            self._pokaz_blad_okno(tytul_okna, tresc_okna)
+            return
+
         if self.dymek_postepu is not None:
             try:
                 self.dymek_postepu.zakoncz_sukcesem(
@@ -3225,6 +3540,8 @@ class OknoGlowne(FluentWidget):
     def _aktywna_karta_upuszczania(self):
         if self.przetwarzanie_aktywne:
             return None
+        if self.stackedWidget.currentWidget() is self.strona_ustawien:
+            return self.karta_dodaj_beda
         if self.stackedWidget.currentWidget() is not self.widok_roboczy:
             return None
         aktywny_tryb = self.stacked_tryb.currentWidget()
@@ -3246,13 +3563,17 @@ class OknoGlowne(FluentWidget):
             self.karta_std_zrodlo.ukryj_overlay()
         if hasattr(self, "karta_kol_form"):
             self.karta_kol_form.ukryj_overlay()
+        if hasattr(self, "karta_dodaj_beda"):
+            self.karta_dodaj_beda.ukryj_overlay()
 
     def dragEnterEvent(self, event):
         karta = self._aktywna_karta_upuszczania()
         if karta is None:
             event.ignore()
             return
-        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(event.mimeData())
+        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(
+            event.mimeData(), rozszerzenia=karta.rozszerzenia
+        )
         if pliki or foldery or nieobslugiwane:
             self._anuluj_ukrycie_overlay()
             if not karta.overlay.isVisible():

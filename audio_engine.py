@@ -97,7 +97,7 @@ def _podlacz_lokalne_modele_portable():
 _podlacz_lokalne_modele_portable()
 
 # Domyślne bedy: nazwa -> {"plik": nazwa_lub_sciezka, "sufiks": sufiks, "domyslne": True}
-WERSJA_APLIKACJI = "2.2.0"
+WERSJA_APLIKACJI = "2.3.0"
 GITHUB_REPO = "skynni/ekstraktor-podcastow"
 URL_GITHUB_RELEASES = f"https://github.com/{GITHUB_REPO}/releases"
 URL_GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -108,6 +108,7 @@ DOMYSLNE_BEDY = {
     "Pasmo poranne": {"plik": "BED Poranek.mp3", "sufiks": "_POR", "domyslne": True},
     DOMYSLNY_BED: {"plik": "BED Livingroom.mp3", "sufiks": "_POP", "domyslne": True},
 }
+ZAREZERWOWANE_NAZWY_BEDOW = frozenset({"Custom", "Brak", "Brak beda"})
 
 SR = 22050
 HOP_LENGTH = 512
@@ -408,6 +409,47 @@ def sciezka_zapisanego_beda(bedy, nazwa_beda):
     if os.path.isabs(plik):
         return os.path.normpath(plik)
     return rozwiaz_sciezke_folderu(plik)
+
+
+def czy_plik_w_folderze_bedow(sciezka_pliku):
+    """Sprawdza, czy podana ścieżka wskazuje na plik wewnątrz folderu Bedy/ programu."""
+    if not sciezka_pliku:
+        return False
+    sciezka_abs = os.path.abspath(sciezka_pliku)
+    katalog_bedow_abs = os.path.abspath(KATALOG_BEDOW)
+    try:
+        wspolny = os.path.commonpath([sciezka_abs, katalog_bedow_abs])
+    except ValueError:
+        return False
+    return (
+        os.path.normcase(wspolny) == os.path.normcase(katalog_bedow_abs)
+        and os.path.normcase(sciezka_abs) != os.path.normcase(katalog_bedow_abs)
+    )
+
+
+def czy_plik_beda_mozna_usunac(sciezka_pliku, bedy, sciezki_w_uzyciu=None):
+    """Zwraca True tylko wtedy, gdy stary plik beda leży w Bedy/ i nie jest już używany."""
+    if not sciezka_pliku or not os.path.isfile(sciezka_pliku):
+        return False
+    if not czy_plik_w_folderze_bedow(sciezka_pliku):
+        return False
+
+    cel_norm = os.path.normcase(os.path.abspath(sciezka_pliku))
+    for info in DOMYSLNE_BEDY.values():
+        dom_abs = os.path.abspath(os.path.join(KATALOG_BEDOW, info["plik"]))
+        if os.path.normcase(dom_abs) == cel_norm:
+            return False
+
+    for nazwa in bedy:
+        sciezka_beda = os.path.abspath(sciezka_zapisanego_beda(bedy, nazwa))
+        if os.path.normcase(sciezka_beda) == cel_norm:
+            return False
+
+    for sciezka in sciezki_w_uzyciu or ():
+        if sciezka and os.path.normcase(os.path.abspath(sciezka)) == cel_norm:
+            return False
+
+    return True
 
 
 def znajdz_ikone_aplikacji():
@@ -2724,6 +2766,9 @@ class SilnikAudio:
             "zapisane_pliki": zapisane_pliki,
             "projekty_reaper": projekty_reaper,
             "podsumowanie": "Zakończono przetwarzanie nagrania.",
+            "uzyto_beda": sciezka_bedu is not None,
+            "liczba_bledow": 0,
+            "liczba_brak_mowy": 0 if zapisane_pliki else 1,
         }
 
     def _przetworz_pozycje_kolejki(
@@ -2780,7 +2825,7 @@ class SilnikAudio:
         if not wynik_pcm["fragmenty"]:
             status_poz(idx, "Brak mowy")
             loguj(f"  Nie wykryto pasującej mowy dla pozycji #{numer}.")
-            return
+            return False
 
         status(f"[{numer}/{liczba_pozycji}] Eksportowanie MP3...")
         data_do_nazwy = poz.get("niestandardowa_data") or niestandardowa_data or data_pliku
@@ -2801,6 +2846,7 @@ class SilnikAudio:
         )
         status_poz(idx, "Zapisano")
         loguj(f"  Zapisano: {sciezka_wyjsciowa}")
+        return True
 
     def wykonaj_kolejke(
         self,
@@ -2834,6 +2880,8 @@ class SilnikAudio:
         projekty_reaper = []
         zajete_sciezki = set()
         liczba_bledow = 0
+        liczba_brak_mowy = 0
+        uzyto_beda_przy_braku_mowy = False
         licznik = {"wartosc": 0}
 
         def aktualizuj_postep():
@@ -2855,7 +2903,7 @@ class SilnikAudio:
             )
 
             try:
-                self._przetworz_pozycje_kolejki(
+                zapisano_poz = self._przetworz_pozycje_kolejki(
                     idx,
                     len(pozycje),
                     poz,
@@ -2873,6 +2921,10 @@ class SilnikAudio:
                     aktualizuj_postep,
                     czy_przerwano_fn,
                 )
+                if not zapisano_poz:
+                    liczba_brak_mowy += 1
+                    if poz.get("sciezka_bedu") is not None:
+                        uzyto_beda_przy_braku_mowy = True
             except AnalizaPrzerwana:
                 status_poz(idx, "Przerwano")
                 raise
@@ -2894,4 +2946,11 @@ class SilnikAudio:
             "zapisane_pliki": zapisane_pliki,
             "projekty_reaper": projekty_reaper,
             "podsumowanie": podsumowanie,
+            "uzyto_beda": (
+                uzyto_beda_przy_braku_mowy
+                if liczba_brak_mowy > 0
+                else any(poz.get("sciezka_bedu") is not None for poz in pozycje)
+            ),
+            "liczba_bledow": liczba_bledow,
+            "liczba_brak_mowy": liczba_brak_mowy,
         }

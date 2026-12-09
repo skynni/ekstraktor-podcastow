@@ -1,9 +1,10 @@
 import os
 import threading
 
-from PySide6.QtCore import QDate, QEvent, QLocale, QPoint, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QDate, QEvent, QLocale, QPoint, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QFileDialog,
     QFrame,
@@ -47,17 +48,21 @@ from qfluentwidgets.components.date_time.calendar_view import CalendarView
 from audio_engine import (
     AnalizaPrzerwana,
     DEFINICJE_SKROTOW,
+    DOMYSLNE_BEDY,
     DOMYSLNY_SUFIKS_BRAK_BEDA,
     KATALOG_SKRYPTU,
+    NAZWA_FOLDERU_BEDY,
     OPIS_PARAMETROW_DETEKCJI,
     QT_FILTR_AUDIO,
     QT_FILTR_WEJSCIE,
     ROZSZERZENIA_WEJSCIOWE,
+    ZAREZERWOWANE_NAZWY_BEDOW,
     formatuj_skrot_do_wyswietlenia,
     formatuj_wybrane_pliki,
     normalizuj_skrot,
     odmien_pliki,
     pobierz_i_rozpakuj_aktualizacje,
+    rozwiaz_sciezke_folderu,
     sciezka_zapisanego_beda,
     sprawdz_aktualizacje_github,
     waliduj_pliki_wejsciowe,
@@ -65,7 +70,7 @@ from audio_engine import (
 )
 
 
-def wydobadz_upuszczone_sciezki(mime_data):
+def wydobadz_upuszczone_sciezki(mime_data, rozszerzenia=ROZSZERZENIA_WEJSCIOWE):
     """Rozdziela upuszczone lokalne ścieżki na poprawne pliki, foldery i nieobsługiwane pliki."""
     if not mime_data.hasUrls():
         return [], [], []
@@ -79,7 +84,7 @@ def wydobadz_upuszczone_sciezki(mime_data):
         if os.path.isdir(sciezka):
             foldery.append(sciezka)
         elif os.path.isfile(sciezka):
-            if sciezka.lower().endswith(ROZSZERZENIA_WEJSCIOWE):
+            if sciezka.lower().endswith(rozszerzenia):
                 pliki_ok.append(sciezka)
             else:
                 nieobslugiwane.append(sciezka)
@@ -94,9 +99,25 @@ class DropZoneWidget(QFrame):
     blad_upuszczenia = Signal(str, str)
     kliknieto = Signal()
 
-    def __init__(self, tekst_glowny, tekst_pomocniczy, akceptuj_foldery=True, parent=None):
+    def __init__(
+        self,
+        tekst_glowny,
+        tekst_pomocniczy,
+        akceptuj_foldery=True,
+        rozszerzenia=ROZSZERZENIA_WEJSCIOWE,
+        komunikat_folder=None,
+        komunikat_format=None,
+        parent=None,
+    ):
         super().__init__(parent)
         self._akceptuj_foldery = akceptuj_foldery
+        self._rozszerzenia = rozszerzenia
+        self._komunikat_folder = (
+            komunikat_folder or "Przeciągnij pliki audio lub archiwa ZIP zamiast folderu."
+        )
+        self._komunikat_format = (
+            komunikat_format or "Obsługiwane formaty to: MP3, WAV, FLAC, OGG, M4A oraz ZIP."
+        )
         self._aktywne_przeciaganie = False
         self.setAcceptDrops(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -151,7 +172,9 @@ class DropZoneWidget(QFrame):
         if not self.isEnabled():
             event.ignore()
             return
-        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(event.mimeData())
+        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(
+            event.mimeData(), rozszerzenia=self._rozszerzenia
+        )
         if pliki or foldery or nieobslugiwane:
             self._aktywne_przeciaganie = True
             self.odswiez_styl()
@@ -171,7 +194,9 @@ class DropZoneWidget(QFrame):
             event.ignore()
             return
 
-        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(event.mimeData())
+        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(
+            event.mimeData(), rozszerzenia=self._rozszerzenia
+        )
         if pliki:
             unikalne = sorted(dict.fromkeys(pliki), key=lambda p: os.path.basename(p))
             self.pliki_upuszczone.emit(unikalne, len(nieobslugiwane))
@@ -181,17 +206,11 @@ class DropZoneWidget(QFrame):
             if self._akceptuj_foldery:
                 self.folder_upuszczony.emit(foldery[0])
             else:
-                self.blad_upuszczenia.emit(
-                    "Nieobsługiwane źródło",
-                    "Przeciągnij pliki audio lub archiwa ZIP zamiast folderu.",
-                )
+                self.blad_upuszczenia.emit("Nieobsługiwane źródło", self._komunikat_folder)
             event.acceptProposedAction()
             return
         if nieobslugiwane:
-            self.blad_upuszczenia.emit(
-                "Nieobsługiwany format pliku",
-                "Obsługiwane formaty to: MP3, WAV, FLAC, OGG, M4A oraz ZIP.",
-            )
+            self.blad_upuszczenia.emit("Nieobsługiwany format pliku", self._komunikat_format)
             event.acceptProposedAction()
             return
         event.ignore()
@@ -204,11 +223,20 @@ class DropOverlayWidget(QFrame):
     opuszczono = Signal()
     zakonczono_drop = Signal()
 
-    def __init__(self, tekst_zachety, tekst_aktywny, tekst_pomocniczy, on_drop_mime, parent=None):
+    def __init__(
+        self,
+        tekst_zachety,
+        tekst_aktywny,
+        tekst_pomocniczy,
+        on_drop_mime,
+        rozszerzenia=ROZSZERZENIA_WEJSCIOWE,
+        parent=None,
+    ):
         super().__init__(parent)
         self._tekst_zachety = tekst_zachety
         self._tekst_aktywny = tekst_aktywny
         self._on_drop_mime = on_drop_mime
+        self._rozszerzenia = rozszerzenia
         self._podswietlony = False
         self.setAcceptDrops(True)
 
@@ -256,7 +284,9 @@ class DropOverlayWidget(QFrame):
         )
 
     def dragEnterEvent(self, event):
-        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(event.mimeData())
+        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(
+            event.mimeData(), rozszerzenia=self._rozszerzenia
+        )
         if pliki or foldery or nieobslugiwane:
             self.najechano.emit()
             self.ustaw_podswietlenie(True)
@@ -295,6 +325,9 @@ class KartaZUpuszczaniem(CardWidget):
         on_drag_enter_okno=None,
         on_drag_leave_okno=None,
         on_drop_zakonczony=None,
+        rozszerzenia=ROZSZERZENIA_WEJSCIOWE,
+        komunikat_folder=None,
+        komunikat_format=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -304,6 +337,14 @@ class KartaZUpuszczaniem(CardWidget):
         self._on_drag_enter_okno = on_drag_enter_okno
         self._on_drag_leave_okno = on_drag_leave_okno
         self._on_drop_zakonczony = on_drop_zakonczony
+        self.rozszerzenia = rozszerzenia
+        self._komunikat_folder = (
+            komunikat_folder
+            or "W trybie kolejki przeciągnij pliki audio lub archiwa ZIP zamiast folderu."
+        )
+        self._komunikat_format = (
+            komunikat_format or "Obsługiwane formaty to: MP3, WAV, FLAC, OGG, M4A oraz ZIP."
+        )
         self.setAcceptDrops(True)
 
         self.overlay = DropOverlayWidget(
@@ -311,6 +352,7 @@ class KartaZUpuszczaniem(CardWidget):
             tekst_aktywny=tekst_aktywny,
             tekst_pomocniczy=tekst_pomocniczy,
             on_drop_mime=self.obsluz_upuszczenie_mime,
+            rozszerzenia=rozszerzenia,
             parent=self,
         )
         if on_drag_enter_okno is not None:
@@ -342,7 +384,9 @@ class KartaZUpuszczaniem(CardWidget):
     def obsluz_upuszczenie_mime(self, mime_data):
         if not self.isEnabled():
             return False
-        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(mime_data)
+        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(
+            mime_data, rozszerzenia=self.rozszerzenia
+        )
         if pliki:
             unikalne = sorted(dict.fromkeys(pliki), key=lambda p: os.path.basename(p))
             self._on_pliki(unikalne, len(nieobslugiwane))
@@ -351,17 +395,11 @@ class KartaZUpuszczaniem(CardWidget):
             if self._on_folder is not None:
                 self._on_folder(foldery[0])
             elif self._on_blad is not None:
-                self._on_blad(
-                    "Nieobsługiwane źródło",
-                    "W trybie kolejki przeciągnij pliki audio lub archiwa ZIP zamiast folderu.",
-                )
+                self._on_blad("Nieobsługiwane źródło", self._komunikat_folder)
             return True
         if nieobslugiwane:
             if self._on_blad is not None:
-                self._on_blad(
-                    "Nieobsługiwany format pliku",
-                    "Obsługiwane formaty to: MP3, WAV, FLAC, OGG, M4A oraz ZIP.",
-                )
+                self._on_blad("Nieobsługiwany format pliku", self._komunikat_format)
             return True
         return False
 
@@ -369,7 +407,9 @@ class KartaZUpuszczaniem(CardWidget):
         if not self.isEnabled():
             event.ignore()
             return
-        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(event.mimeData())
+        pliki, foldery, nieobslugiwane = wydobadz_upuszczone_sciezki(
+            event.mimeData(), rozszerzenia=self.rozszerzenia
+        )
         if pliki or foldery or nieobslugiwane:
             if self._on_drag_enter_okno is not None:
                 self._on_drag_enter_okno()
@@ -462,8 +502,9 @@ class OknoZakonczeniaDialog(MessageBoxBase):
         self._on_otworz_folder = on_otworz_folder
         self._on_popraw_reaper = on_popraw_reaper
         self._on_otworz_plik = on_otworz_plik
+        self.przyciski_odtworz = []
 
-        self.widget.setMinimumWidth(520)
+        self.widget.setMinimumWidth(580)
 
         tytul = SubtitleLabel("Analiza zakończona", self)
         opis = BodyLabel(
@@ -476,22 +517,53 @@ class OknoZakonczeniaDialog(MessageBoxBase):
 
         if zapisane_pliki:
             self.lista_plikow = QListWidget(self)
-            self.lista_plikow.setMaximumHeight(130)
+            self.lista_plikow.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
             self.lista_plikow.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            self.lista_plikow.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+            self.lista_plikow.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self.lista_plikow.setStyleSheet(
                 "QListWidget { border-radius: 6px; padding: 4px; background: rgba(128,128,128,0.08); }"
+                "QListWidget::item { border-radius: 4px; }"
+                "QListWidget::item:hover { background: rgba(128,128,128,0.10); }"
             )
+            wysokosc_wiersza = 40
             for sciezka in zapisane_pliki:
-                element = QListWidgetItem(os.path.basename(sciezka))
+                element = QListWidgetItem()
                 element.setData(Qt.ItemDataRole.UserRole, sciezka)
-                element.setToolTip("Kliknij dwukrotnie, aby odsłuchać ten plik")
+                element.setToolTip("Kliknij dwukrotnie lub użyj przycisku Odtwórz, aby odsłuchać podcast")
+
+                wiersz = QWidget(self.lista_plikow)
+                wiersz.setStyleSheet("QWidget { background: transparent; }")
+                uklad_wiersza = QHBoxLayout(wiersz)
+                uklad_wiersza.setContentsMargins(8, 4, 6, 4)
+                uklad_wiersza.setSpacing(10)
+
+                lbl_nazwa = BodyLabel(os.path.basename(sciezka), wiersz)
+                lbl_nazwa.setToolTip(sciezka)
+                lbl_nazwa.setCursor(Qt.CursorShape.PointingHandCursor)
+                uklad_wiersza.addWidget(lbl_nazwa, 1)
+
+                btn_odtworz = PushButton(FluentIcon.PLAY, "Odtwórz", wiersz)
+                btn_odtworz.setFixedHeight(28)
+                btn_odtworz.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_odtworz.setToolTip(f"Odtwórz '{os.path.basename(sciezka)}'")
+                btn_odtworz.setEnabled(self._on_otworz_plik is not None)
+                btn_odtworz.clicked.connect(
+                    lambda _checked=False, sc=sciezka: self._otworz_plik(sc)
+                )
+                uklad_wiersza.addWidget(btn_odtworz, 0)
+                self.przyciski_odtworz.append(btn_odtworz)
+
+                element.setSizeHint(QSize(0, max(wysokosc_wiersza, wiersz.sizeHint().height())))
                 self.lista_plikow.addItem(element)
+                self.lista_plikow.setItemWidget(element, wiersz)
+
+            docelowa_wys = min(172, len(zapisane_pliki) * wysokosc_wiersza + 12)
+            self.lista_plikow.setFixedHeight(docelowa_wys)
             self.lista_plikow.itemDoubleClicked.connect(self._dwuklik_pliku)
             self.viewLayout.addWidget(self.lista_plikow)
 
             podpowiedz = CaptionLabel(
-                "Dwuklik na pliku uruchamia odsłuch. "
+                "Kliknij 'Odtwórz' przy pliku (lub dwukrotnie na wiersz), aby odsłuchać gotowy podcast. "
                 "'Popraw w Reaper' tworzy projekt .rpp z oryginalnymi nagraniami i markerami.",
                 self,
             )
@@ -502,7 +574,9 @@ class OknoZakonczeniaDialog(MessageBoxBase):
         self.yesButton.hide()
         self.cancelButton.hide()
 
-        self.przycisk_folder = PrimaryPushButton(FluentIcon.FOLDER, "Odsłuchaj", self)
+        self.przycisk_folder = PrimaryPushButton(
+            FluentIcon.FOLDER, "Otwórz w eksploratorze plików", self
+        )
         self.przycisk_folder.clicked.connect(lambda: self._on_otworz_folder(self._folder_wy))
 
         self.przycisk_reaper = PushButton(FluentIcon.EDIT, "Popraw w Reaper", self)
@@ -512,14 +586,16 @@ class OknoZakonczeniaDialog(MessageBoxBase):
         self.przycisk_ok = PushButton("Zamknij", self)
         self.przycisk_ok.clicked.connect(self.accept)
 
-        self.buttonLayout.addWidget(self.przycisk_folder, 1)
+        self.buttonLayout.addWidget(self.przycisk_folder, 2)
         self.buttonLayout.addWidget(self.przycisk_reaper, 1)
         self.buttonLayout.addWidget(self.przycisk_ok, 0)
 
-    def _dwuklik_pliku(self, item):
-        sciezka = item.data(Qt.ItemDataRole.UserRole)
+    def _otworz_plik(self, sciezka):
         if sciezka and self._on_otworz_plik is not None:
             self._on_otworz_plik(sciezka)
+
+    def _dwuklik_pliku(self, item):
+        self._otworz_plik(item.data(Qt.ItemDataRole.UserRole))
 
     def _klik_reaper(self):
         self._on_popraw_reaper(self._projekty_reaper, self._folder_wy, self)
@@ -1360,6 +1436,141 @@ class OknoEdycjiPozycjiKolejkiDialog(MessageBoxBase):
             "sufiks": sufiks,
             "niestandardowa_data": self.picker_daty.pobierz_date_str(),
             "status": "Oczekuje",
+        }
+        return True
+
+
+class OknoEdycjiBedaDialog(MessageBoxBase):
+    """Fluent okno edycji zapisanego własnego beda (nazwa, sufiks, plik audio)."""
+
+    def __init__(self, nazwa, info, sciezka_pliku, istniejace_nazwy, ostatni_katalog=None, parent=None):
+        super().__init__(parent)
+        self._stara_nazwa = nazwa
+        self._istniejace_nazwy = set(istniejace_nazwy)
+        self._ostatni_katalog = ostatni_katalog or KATALOG_SKRYPTU
+        self.wynik = None
+
+        self.widget.setMinimumWidth(520)
+        self.widget.setMaximumWidth(600)
+
+        self.viewLayout.addWidget(SubtitleLabel(f"Edycja beda: {nazwa}", self))
+
+        wiersz_dane = QHBoxLayout()
+        wiersz_dane.setSpacing(12)
+
+        kol_nazwa = QVBoxLayout()
+        kol_nazwa.setSpacing(6)
+        kol_nazwa.addWidget(StrongBodyLabel("Nazwa beda", self))
+        self.edit_nazwa = LineEdit(self)
+        self.edit_nazwa.setPlaceholderText("np. Pasmo wieczorne")
+        self.edit_nazwa.setText(nazwa)
+        kol_nazwa.addWidget(self.edit_nazwa)
+        wiersz_dane.addLayout(kol_nazwa, 1)
+
+        kol_sufiks = QVBoxLayout()
+        kol_sufiks.setSpacing(6)
+        kol_sufiks.addWidget(StrongBodyLabel("Sufiks nazwy pliku", self))
+        self.edit_sufiks = LineEdit(self)
+        self.edit_sufiks.setPlaceholderText("np. _WIE")
+        self.edit_sufiks.setFixedWidth(140)
+        self.edit_sufiks.setText(info.get("sufiks", ""))
+        kol_sufiks.addWidget(self.edit_sufiks)
+        wiersz_dane.addLayout(kol_sufiks)
+
+        self.viewLayout.addLayout(wiersz_dane)
+
+        self.viewLayout.addWidget(StrongBodyLabel("Plik audio beda", self))
+        wiersz_plik = QHBoxLayout()
+        wiersz_plik.setSpacing(8)
+        self.edit_plik = LineEdit(self)
+        self.edit_plik.setPlaceholderText("Wybierz plik MP3, WAV, FLAC, OGG lub M4A...")
+        self.edit_plik.setText(os.path.normpath(sciezka_pliku) if sciezka_pliku else "")
+        self.btn_plik = PushButton(FluentIcon.FOLDER, "Wybierz plik...", self)
+        self.btn_plik.clicked.connect(self._wybierz_plik)
+        wiersz_plik.addWidget(self.edit_plik, 1)
+        wiersz_plik.addWidget(self.btn_plik)
+        self.viewLayout.addLayout(wiersz_plik)
+
+        self.lbl_info = CaptionLabel(
+            f"Po zmianie pliku audio jego kopia zostanie zapisana w folderze {NAZWA_FOLDERU_BEDY} programu.",
+            self,
+        )
+        self.lbl_info.setWordWrap(True)
+        self.viewLayout.addWidget(self.lbl_info)
+
+        self.lbl_blad = CaptionLabel("", self)
+        self.lbl_blad.setStyleSheet("color: #D13438;")
+        self.lbl_blad.setWordWrap(True)
+        self.lbl_blad.hide()
+        self.viewLayout.addWidget(self.lbl_blad)
+
+        self.yesButton.setText("Zapisz zmiany")
+        self.cancelButton.setText("Anuluj")
+
+    def _pokaz_blad(self, tekst):
+        self.lbl_blad.setText(tekst)
+        self.lbl_blad.show()
+
+    def _wybierz_plik(self):
+        aktualny = self.edit_plik.text().strip()
+        if aktualny and not os.path.isabs(aktualny):
+            aktualny = rozwiaz_sciezke_folderu(aktualny)
+        katalog_aktualny = os.path.dirname(aktualny) if aktualny else ""
+        pocz = (
+            katalog_aktualny
+            if katalog_aktualny and os.path.isdir(katalog_aktualny)
+            else self._ostatni_katalog
+        )
+        sciezka, _ = QFileDialog.getOpenFileName(
+            self, "Wybierz plik z bedem", pocz, QT_FILTR_AUDIO
+        )
+        if sciezka:
+            self.edit_plik.setText(os.path.normpath(sciezka))
+            self.lbl_blad.hide()
+
+    def validate(self):
+        self.lbl_blad.hide()
+        nazwa = self.edit_nazwa.text().strip()
+        sufiks = self.edit_sufiks.text().strip()
+        sciezka_tekst = self.edit_plik.text().strip()
+
+        if not nazwa:
+            self._pokaz_blad("Podaj nazwę beda.")
+            self.edit_nazwa.setFocus()
+            return False
+        if nazwa in ZAREZERWOWANE_NAZWY_BEDOW or nazwa in DOMYSLNE_BEDY:
+            self._pokaz_blad("Ta nazwa jest zarezerwowana. Wybierz inną.")
+            self.edit_nazwa.setFocus()
+            return False
+        if nazwa != self._stara_nazwa and nazwa in self._istniejace_nazwy:
+            self._pokaz_blad("Bed o tej nazwie już istnieje. Wybierz inną nazwę.")
+            self.edit_nazwa.setFocus()
+            return False
+
+        if not sciezka_tekst:
+            self._pokaz_blad("Wybierz poprawny plik audio z bedem.")
+            self.edit_plik.setFocus()
+            return False
+        sciezka_rozw = (
+            os.path.normpath(sciezka_tekst)
+            if os.path.isabs(sciezka_tekst)
+            else rozwiaz_sciezke_folderu(sciezka_tekst)
+        )
+        if not os.path.isfile(sciezka_rozw):
+            self._pokaz_blad("Wybierz poprawny plik audio z bedem.")
+            self.edit_plik.setFocus()
+            return False
+
+        poprawny, blad = waliduj_sufiks(sufiks)
+        if not poprawny:
+            self._pokaz_blad(blad)
+            self.edit_sufiks.setFocus()
+            return False
+
+        self.wynik = {
+            "nazwa": nazwa,
+            "sufiks": sufiks,
+            "sciezka_pliku": sciezka_rozw,
         }
         return True
 

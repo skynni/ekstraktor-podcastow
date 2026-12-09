@@ -259,6 +259,53 @@ class TestAudioEngine(unittest.TestCase):
                 with open(os.path.join(katalog_bedow, "wieczor_2.mp3"), "rb") as f:
                     self.assertEqual(f.read(), b"BED_CONTENT_B_DIFFERENT")
 
+    def test_czy_plik_beda_mozna_usunac(self):
+        with tempfile.TemporaryDirectory() as td:
+            katalog_app = os.path.join(td, "app")
+            katalog_bedow = os.path.join(katalog_app, "Bedy")
+            katalog_zew = os.path.join(td, "zew")
+            os.makedirs(katalog_bedow)
+            os.makedirs(katalog_zew)
+
+            plik_w_bedach = os.path.join(katalog_bedow, "stary.mp3")
+            plik_domyslny = os.path.join(katalog_bedow, "BED Poranek.mp3")
+            plik_zew = os.path.join(katalog_zew, "zewnetrzny.mp3")
+            for sc in (plik_w_bedach, plik_domyslny, plik_zew):
+                with open(sc, "wb") as f:
+                    f.write(b"DATA")
+
+            with mock.patch.object(ae, "KATALOG_SKRYPTU", katalog_app), mock.patch.object(
+                ae, "KATALOG_BEDOW", katalog_bedow
+            ):
+                self.assertTrue(ae.czy_plik_w_folderze_bedow(plik_w_bedach))
+                self.assertFalse(ae.czy_plik_w_folderze_bedow(plik_zew))
+                self.assertFalse(ae.czy_plik_w_folderze_bedow(katalog_bedow))
+
+                # Nieużywany plik w Bedy/ można bezpiecznie usunąć po potwierdzeniu użytkownika
+                self.assertTrue(ae.czy_plik_beda_mozna_usunac(plik_w_bedach, {}))
+
+                # Plik poza Bedy/ lub nieistniejący nigdy nie jest kandydatem do usunięcia
+                self.assertFalse(ae.czy_plik_beda_mozna_usunac(plik_zew, {}))
+                self.assertFalse(
+                    ae.czy_plik_beda_mozna_usunac(os.path.join(katalog_bedow, "brak.mp3"), {})
+                )
+
+                # Plik domyślnego beda nigdy nie może zostać usunięty
+                self.assertFalse(ae.czy_plik_beda_mozna_usunac(plik_domyslny, {}))
+
+                # Plik wciąż używany przez inny bed nie może zostać usunięty
+                bedy_uzywajace = {
+                    "Inny": {"plik": "Bedy/stary.mp3", "sufiks": "_INN", "domyslne": False}
+                }
+                self.assertFalse(ae.czy_plik_beda_mozna_usunac(plik_w_bedach, bedy_uzywajace))
+
+                # Plik wciąż używany w kolejce nie może zostać usunięty
+                self.assertFalse(
+                    ae.czy_plik_beda_mozna_usunac(
+                        plik_w_bedach, {}, sciezki_w_uzyciu=[plik_w_bedach]
+                    )
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
