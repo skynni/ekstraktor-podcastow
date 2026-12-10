@@ -306,6 +306,97 @@ class TestAudioEngine(unittest.TestCase):
                     )
                 )
 
+    def test_tryb_z_bedem_wykrywa_wejscia_na_glosnym_bedzie_i_przycina_czyste_intro(self):
+        import soundfile as sf
+
+        sciezka_beda = ae.sciezka_zapisanego_beda(ae.DOMYSLNE_BEDY, ae.DOMYSLNY_BED)
+        sciezka_zlego_beda = ae.sciezka_zapisanego_beda(ae.DOMYSLNE_BEDY, "Pasmo poranne")
+        bed_pcm, sr_bed = ae._wczytaj_audio_pcm(sciezka_beda)
+        self.assertGreaterEqual(bed_pcm.shape[1], 2)
+
+        # Budujemy syntetyczne 35-sekundowe nagranie stereo na prawdziwym BED Livingroom:
+        # 0-7s: czysty instrumentalny bed bez głosu (intro / przypadkowy start)
+        # 7-23s: głos prowadzącego w centrum panoramy (Mid, pasmo 400-1800 Hz) na głośnym bedzie
+        # 23-35s: cisza (brak beda)
+        n_35 = int(35 * sr_bed)
+        n_23 = int(23 * sr_bed)
+        n_7 = int(7 * sr_bed)
+        nagranie = np.zeros((n_35, 2), dtype=np.float32)
+        bed_f = bed_pcm[:n_23].astype(np.float32) / 32768.0
+        nagranie[:n_23] = bed_f * 0.75
+
+        t = np.arange(n_23 - n_7, dtype=np.float32) / float(sr_bed)
+        # Modulowany sygnał w paśmie mowy (400 + 850 + 1350 Hz) wyłącznie w centrum stereo (L == R)
+        obwiednia = 0.55 + 0.45 * np.sin(2.0 * np.pi * 3.5 * t)
+        glos = obwiednia * (
+            0.14 * np.sin(2.0 * np.pi * 420.0 * t)
+            + 0.11 * np.sin(2.0 * np.pi * 870.0 * t)
+            + 0.08 * np.sin(2.0 * np.pi * 1410.0 * t)
+        )
+        nagranie[n_7:n_23, 0] += glos
+        nagranie[n_7:n_23, 1] += glos
+        nagranie = np.clip(nagranie, -0.99, 0.99)
+
+        # Drugie nagranie: 15s samego czystego beda (przypadkowe włączenie beda bez mówienia)
+        czysty_bed = np.clip(bed_pcm[: int(15 * sr_bed)].astype(np.float32) / 32768.0, -0.99, 0.99)
+
+        with tempfile.TemporaryDirectory() as td:
+            plik_z_glosem = os.path.join(td, "2026.12.10_test_wejscie.wav")
+            plik_czysty_bed = os.path.join(td, "2026.12.10_czysty_bed.wav")
+            sf.write(plik_z_glosem, nagranie, sr_bed, subtype="PCM_16")
+            sf.write(plik_czysty_bed, czysty_bed, sr_bed, subtype="PCM_16")
+
+            silnik = ae.SilnikAudio()
+            wzorzec_ok = silnik.pobierz_wzorzec_beda(sciezka_beda, uzyj_side=True)
+            wzorzec_zly = silnik.pobierz_wzorzec_beda(sciezka_zlego_beda, uzyj_side=True)
+
+            # Symulacja błędu mono-VAD (inaSpeechSegmenter klasyfikuje głośny bed jako 'music')
+            with mock.patch.object(
+                silnik, "_segmentuj_z_cech", return_value=[("music", 0.0, 35.0)]
+            ):
+                wynik_ok, _, wycinki_ok = silnik.przetworz_zestaw_plikow(
+                    [plik_z_glosem], wzorzec_ok, prog=0.40, uzyj_side=True, scalaj_przerwy=True
+                )
+
+            # 1. Wejście na głośnym bedzie MUSI zostać wykryte i przycięte po czystym 7-sekundowym intro
+            self.assertTrue(wynik_ok["fragmenty"], "Pominięto wejście z wyraźnym bedem!")
+            self.assertEqual(len(wycinki_ok), 1)
+            self.assertGreaterEqual(wycinki_ok[0]["start_sek"], 4.5)
+            self.assertLessEqual(wycinki_ok[0]["start_sek"], 9.0)
+            self.assertGreaterEqual(wycinki_ok[0]["dlugosc_sek"], 12.0)
+            self.assertLessEqual(wycinki_ok[0]["dlugosc_sek"], 18.5)
+
+            # 2. Sam czysty bed bez głosu prowadzącego (przypadkowe puszczenie) musi zostać odrzucony
+            wynik_czysty, _, wycinki_czysty = silnik.przetworz_zestaw_plikow(
+                [plik_czysty_bed], wzorzec_ok, prog=0.40, uzyj_side=True, scalaj_przerwy=True
+            )
+            self.assertEqual(wynik_czysty["fragmenty"], [])
+            self.assertEqual(wycinki_czysty, [])
+
+            # 3. Niepasujący bed nie może wyprodukować fałszywych wejść
+            wynik_zly, _, _ = silnik.przetworz_zestaw_plikow(
+                [plik_z_glosem], wzorzec_zly, prog=0.40, uzyj_side=True, scalaj_przerwy=True
+            )
+            self.assertEqual(wynik_zly["fragmenty"], [])
+
+            # 4. Czysta cisza w _oblicz_profil_ms_mowy nie daje fałszywego stosunku 1.0
+            cisza = np.zeros(ae.SR * 2, dtype=np.float32)
+            profil_ciszy = ae._oblicz_profil_ms_mowy(cisza, cisza, sr=ae.SR)
+            self.assertTrue(np.all(profil_ciszy == 0.0))
+
+            # 5. Nachodzące regiony po doprecyzowaniu krawędzi (±4s) scalają się bez duplikacji
+            scalone = ae._scal_nachodzace_regiony_beda(
+                [
+                    (100.0, 123.5, 0.80, [(100.0, 10.0, 0.80)]),
+                    (121.5, 145.0, 0.85, [(121.5, 31.5, 0.85)]),
+                    (200.0, 220.0, 0.70, [(200.0, 5.0, 0.70)]),
+                ]
+            )
+            self.assertEqual(len(scalone), 2)
+            self.assertEqual((scalone[0][0], scalone[0][1]), (100.0, 145.0))
+            self.assertAlmostEqual(scalone[0][2], 0.85)
+            self.assertEqual((scalone[1][0], scalone[1][1]), (200.0, 220.0))
+
 
 if __name__ == "__main__":
     unittest.main()

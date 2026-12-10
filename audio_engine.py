@@ -69,7 +69,7 @@ try:
     import soxr
 except Exception:
     soxr = None
-from scipy.fft import next_fast_len
+from scipy.fft import irfft, next_fast_len, rfft
 from scipy.signal import resample_poly
 from inaSpeechSegmenter import Segmenter
 import inaSpeechSegmenter.segmenter as _ina_segmenter
@@ -97,7 +97,7 @@ def _podlacz_lokalne_modele_portable():
 _podlacz_lokalne_modele_portable()
 
 # Domyślne bedy: nazwa -> {"plik": nazwa_lub_sciezka, "sufiks": sufiks, "domyslne": True}
-WERSJA_APLIKACJI = "2.3.0"
+WERSJA_APLIKACJI = "2.4.0"
 GITHUB_REPO = "skynni/ekstraktor-podcastow"
 URL_GITHUB_RELEASES = f"https://github.com/{GITHUB_REPO}/releases"
 URL_GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -115,6 +115,18 @@ HOP_LENGTH = 512
 CQT_N_BINS = 60
 CQT_BINS_PER_OCTAVE = 12
 CQT_FMIN = librosa.note_to_hz("C2")
+SR_SKAN_BEDA = 11025
+HOP_SKAN_BEDA = 512
+CQT_N_BINS_SKAN = 48
+OKNO_SKAN_BEDA_SEK = 4.0
+KROK_SKAN_BEDA_SEK = 2.0
+OKNO_KRAWEDZI_BEDA_SEK = 2.5
+KROK_KRAWEDZI_BEDA_SEK = 0.5
+KROK_PROFILU_GLOSU_SEK = 0.5
+MIN_DLUGOSC_GLOSU_NA_BEDZIE_SEK = 2.5
+MAX_LUKA_GLOSU_NA_BEDZIE_SEK = 8.0
+MIN_RATIO_SIDE_BEDA = 0.15
+PROG_NADMIARU_GLOSU_MS = 1.25
 MIN_RAMEK_BEDA = 5
 MIN_DLUGOSC_SEK = 0.6
 MIN_DLUGOSC_BEZ_BEDA_SEK = 1.5
@@ -259,8 +271,8 @@ OPIS_PARAMETROW_DETEKCJI = [
     ),
     (
         "3. Scalanie krótkich przerw na tym samym bedzie",
-        "Jeśli prowadzący zrobi krótki oddech lub pauzę (do 4 s), a podkład gra dalej "
-        "w tej samej synchronizacji, program łączy takie fragmenty w jedno ciągłe wejście "
+        "Jeśli prowadzący zrobi krótki oddech lub pauzę (do 8 s), a podkład gra dalej, "
+        "program łączy takie fragmenty w jedno ciągłe wejście "
         "zamiast ciąć je na drobne kawałki ze sztuczną ciszą w środku. Na krawędziach dodaje "
         "150 ms marginesu i 25 ms fade, żeby uniknąć trzasków i uciętych końcówek słów.",
     ),
@@ -747,57 +759,57 @@ def _wczytaj_audio_pcm(sciezka):
     return probki, int(audio_16.frame_rate)
 
 
-def _wyciagnij_mono_16k_z_pcm(probki_int16, sr_zrodlo, czy_przerwano_fn=None):
-    """Konwertuje 2D int16 PCM do 16 kHz mono float32 strumieniowo (niskie zużycie RAM)."""
+def _wyciagnij_sygnal_z_pcm(probki_int16, sr_zrodlo, sr_cel, side=False, czy_przerwano_fn=None):
+    """Konwertuje 2D int16 PCM do mono lub Side float32 w sr_cel strumieniowo (niskie zużycie RAM)."""
     sr_zrodlo = int(sr_zrodlo)
+    sr_cel = int(sr_cel)
     n_probek = len(probki_int16)
     if n_probek == 0:
         return np.empty(0, dtype=np.float32)
 
     kanaly = probki_int16.shape[1]
-    skala = np.float32(1.0 / 32768.0)
+    uzyj_side = bool(side) and kanaly >= 2
+    skala_mono = np.float32(0.5 / 32768.0) if kanaly >= 2 else np.float32(1.0 / 32768.0)
+    skala_side = np.float32(1.0 / 32768.0)
     krok = max(sr_zrodlo * 30, 65536)
 
-    if sr_zrodlo == 16000:
+    def _miks_wycinka(sl):
+        if uzyj_side:
+            return (sl[:, 0].astype(np.float32) - sl[:, 1].astype(np.float32)) * skala_side
         if kanaly >= 2:
-            return (
-                (probki_int16[:, 0].astype(np.float32) + probki_int16[:, 1].astype(np.float32))
-                * np.float32(0.5 / 32768.0)
-            )
-        return probki_int16[:, 0].astype(np.float32) * skala
+            return (sl[:, 0].astype(np.float32) + sl[:, 1].astype(np.float32)) * skala_mono
+        return sl[:, 0].astype(np.float32) * skala_mono
+
+    if sr_zrodlo == sr_cel:
+        return _miks_wycinka(probki_int16)
 
     if soxr is None:
         if czy_przerwano_fn is not None and czy_przerwano_fn():
             raise AnalizaPrzerwana("Analiza została przerwana przez użytkownika.")
-        if kanaly >= 2:
-            mono = (
-                probki_int16[:, 0].astype(np.float32) + probki_int16[:, 1].astype(np.float32)
-            ) * np.float32(0.5 / 32768.0)
-        else:
-            mono = probki_int16[:, 0].astype(np.float32) * skala
-        return _resampluj_sygnal(mono, sr_zrodlo, 16000)
+        return _resampluj_sygnal(_miks_wycinka(probki_int16), sr_zrodlo, sr_cel)
 
     strumien = soxr.ResampleStream(
-        sr_zrodlo, 16000, num_channels=1, dtype="float32", quality="HQ"
+        sr_zrodlo, sr_cel, num_channels=1, dtype="float32", quality="HQ"
     )
     fragmenty = []
     for start in range(0, n_probek, krok):
         if czy_przerwano_fn is not None and czy_przerwano_fn():
             raise AnalizaPrzerwana("Analiza została przerwana przez użytkownika.")
         wycinek = probki_int16[start : start + krok]
-        if kanaly >= 2:
-            mono = (
-                wycinek[:, 0].astype(np.float32) + wycinek[:, 1].astype(np.float32)
-            ) * np.float32(0.5 / 32768.0)
-        else:
-            mono = wycinek[:, 0].astype(np.float32) * skala
         ostatni = (start + krok) >= n_probek
-        wyj = strumien.resample_chunk(mono, last=ostatni)
+        wyj = strumien.resample_chunk(_miks_wycinka(wycinek), last=ostatni)
         if len(wyj) > 0:
             fragmenty.append(wyj)
     if not fragmenty:
         return np.empty(0, dtype=np.float32)
     return np.concatenate(fragmenty).astype(np.float32, copy=False)
+
+
+def _wyciagnij_mono_16k_z_pcm(probki_int16, sr_zrodlo, czy_przerwano_fn=None):
+    """Konwertuje 2D int16 PCM do 16 kHz mono float32 strumieniowo (niskie zużycie RAM)."""
+    return _wyciagnij_sygnal_z_pcm(
+        probki_int16, sr_zrodlo, sr_cel=16000, side=False, czy_przerwano_fn=czy_przerwano_fn
+    )
 
 
 def _oblicz_cechy_segmentera_z_pcm(probki_int16, sr_zrodlo, czy_przerwano_fn=None):
@@ -1010,13 +1022,13 @@ def _normalizuj_ramki(macierz):
     return macierz / normy
 
 
-def oblicz_cechy_audio(y, sr=SR):
+def oblicz_cechy_audio(y, sr=SR, hop_length=HOP_LENGTH, n_bins=CQT_N_BINS):
     cqt = np.abs(
         librosa.cqt(
             y=y,
             sr=sr,
-            hop_length=HOP_LENGTH,
-            n_bins=CQT_N_BINS,
+            hop_length=hop_length,
+            n_bins=n_bins,
             bins_per_octave=CQT_BINS_PER_OCTAVE,
             fmin=CQT_FMIN,
         )
@@ -1035,24 +1047,90 @@ def oblicz_cechy_audio(y, sr=SR):
     return polaczone / np.float32(np.sqrt(2.0))
 
 
-def przygotuj_wzorzec_beda(y_podklad, sr=SR):
+def _oblicz_profil_ms_mowy(y_mono, y_side, sr=SR, krok_sek=KROK_PROFILU_GLOSU_SEK):
+    """Wyznacza profil stosunku RMS Mid/Side w paśmie mowy (300-3400 Hz) w krokach krok_sek."""
+    if len(y_mono) == 0 or len(y_side) == 0:
+        return np.empty(0, dtype=np.float32)
+    n_fft = min(1024, max(64, len(y_mono)))
+    hop = min(512, max(16, n_fft // 2))
+    stft_m = np.abs(librosa.stft(y_mono, n_fft=n_fft, hop_length=hop)) ** 2
+    stft_s = np.abs(librosa.stft(y_side, n_fft=n_fft, hop_length=hop)) ** 2
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+    maska = (freqs >= 300.0) & (freqs <= 3400.0)
+    if not np.any(maska):
+        return np.empty(0, dtype=np.float32)
+    em = np.sum(stft_m[maska, :], axis=0)
+    es = np.sum(stft_s[maska, :], axis=0)
+    fps = sr / float(hop)
+    n_krokow = max(1, int(np.ceil(len(y_mono) / float(sr * krok_sek))))
+    stosunki = np.zeros(n_krokow, dtype=np.float32)
+    prog_ciszy = 1e-4
+    for k in range(n_krokow):
+        f0 = int(k * krok_sek * fps)
+        if f0 >= len(em):
+            stosunki[k] = stosunki[k - 1] if k > 0 else 0.0
+            continue
+        f1 = max(f0 + 1, min(len(em), int((k + 1) * krok_sek * fps)))
+        rm = float(np.sqrt(np.mean(em[f0:f1])))
+        if rm < prog_ciszy:
+            stosunki[k] = 0.0
+            continue
+        rs = float(np.sqrt(np.mean(es[f0:f1]) + 1e-12))
+        stosunki[k] = rm / rs
+    return stosunki
+
+
+def _zbuduj_wzorzec_fft(cechy, sr, hop_length):
+    """Buduje podwojony bufor FFT do kołowej korelacji z wzorcem beda."""
+    n_bed = cechy.shape[1]
+    bed_podwojony = np.concatenate([cechy, cechy], axis=1)
+    n_fft = next_fast_len(bed_podwojony.shape[1])
+    fft_bed = rfft(bed_podwojony, n=n_fft, axis=1).astype(np.complex64)
+    return {
+        "n_bed": n_bed,
+        "dlugosc_sek": n_bed * hop_length / float(sr),
+        "n_fft": n_fft,
+        "fft_bed": fft_bed,
+    }
+
+
+def przygotuj_wzorzec_beda(y_podklad, sr=SR, y_podklad_mid=None, y_podklad_side=None):
     if len(y_podklad) < int(MIN_DLUGOSC_SEK * sr):
         raise ValueError("Plik beda jest zbyt krótki lub pusty.")
 
     cechy_beda = oblicz_cechy_audio(y_podklad, sr=sr)
-    n_bed = cechy_beda.shape[1]
-    if n_bed < MIN_RAMEK_BEDA:
+    if cechy_beda.shape[1] < MIN_RAMEK_BEDA:
         raise ValueError("Plik beda nie zawiera wystarczającej ilości danych audio.")
 
-    bed_podwojony = np.concatenate([cechy_beda, cechy_beda], axis=1)
-    n_fft = next_fast_len(bed_podwojony.shape[1])
-    fft_bed = np.fft.rfft(bed_podwojony, n=n_fft, axis=1)
-    return {
-        "n_bed": n_bed,
-        "dlugosc_sek": n_bed * HOP_LENGTH / sr,
-        "n_fft": n_fft,
-        "fft_bed": fft_bed,
-    }
+    wzorzec = _zbuduj_wzorzec_fft(cechy_beda, sr=sr, hop_length=HOP_LENGTH)
+
+    # Wzorzec do szybkiego skanowania całego nagrania (11025 Hz, 4 oktawy Log-CQT+Delta)
+    y_skan = _resampluj_sygnal(y_podklad.astype(np.float32, copy=False), sr, SR_SKAN_BEDA)
+    cechy_skan = oblicz_cechy_audio(
+        y_skan, sr=SR_SKAN_BEDA, hop_length=HOP_SKAN_BEDA, n_bins=CQT_N_BINS_SKAN
+    )
+    wzorzec_skan = (
+        _zbuduj_wzorzec_fft(cechy_skan, sr=SR_SKAN_BEDA, hop_length=HOP_SKAN_BEDA)
+        if cechy_skan.shape[1] >= MIN_RAMEK_BEDA
+        else None
+    )
+
+    bed_jest_stereo = False
+    profil_ms_mowy = None
+    if y_podklad_mid is not None and y_podklad_side is not None and len(y_podklad_mid) == len(y_podklad_side):
+        rms_mid = float(np.sqrt(np.mean(y_podklad_mid ** 2)) + 1e-12)
+        rms_side = float(np.sqrt(np.mean(y_podklad_side ** 2)))
+        if (rms_side / rms_mid) >= MIN_RATIO_SIDE_BEDA:
+            bed_jest_stereo = True
+            profil_ms_mowy = _oblicz_profil_ms_mowy(
+                y_podklad_mid, y_podklad_side, sr=sr, krok_sek=KROK_PROFILU_GLOSU_SEK
+            )
+
+    wzorzec["scan"] = wzorzec_skan
+    wzorzec["bed_jest_stereo"] = bed_jest_stereo
+    wzorzec["profil_ms_mowy"] = profil_ms_mowy
+    wzorzec["krok_profilu_sek"] = KROK_PROFILU_GLOSU_SEK
+    return wzorzec
 
 
 def _korelacja_okna_fft(cechy_frag, wzorzec_beda):
@@ -1061,12 +1139,261 @@ def _korelacja_okna_fft(cechy_frag, wzorzec_beda):
     fft_bed = wzorzec_beda["fft_bed"]
     n_frag = cechy_frag.shape[1]
 
-    fft_frag = np.fft.rfft(cechy_frag, n=n_fft, axis=1)
+    fft_frag = rfft(cechy_frag, n=n_fft, axis=1)
     korelacja = (
-        np.fft.irfft(np.sum(fft_bed * np.conj(fft_frag), axis=0), n=n_fft)[:n_bed] / n_frag
+        irfft(np.sum(fft_bed * np.conj(fft_frag), axis=0), n=n_fft)[:n_bed] / float(n_frag)
     )
     najlepszy_indeks = int(np.argmax(korelacja))
     return float(korelacja[najlepszy_indeks]), najlepszy_indeks
+
+
+def _korelacja_okien_wsadowa(cechy, starty, win_f, wzorzec_fft, czy_przerwano_fn=None, paczka_rozmiar=32):
+    """Liczy maksymalną korelację i indeks przesunięcia w bedzie dla listy okien wsadowo."""
+    n_fft = wzorzec_fft["n_fft"]
+    n_bed = wzorzec_fft["n_bed"]
+    fft_bed = wzorzec_fft["fft_bed"]
+    wyniki = np.empty(len(starty), dtype=np.float32)
+    indeksy = np.empty(len(starty), dtype=np.int64)
+
+    for b0 in range(0, len(starty), paczka_rozmiar):
+        if czy_przerwano_fn is not None and czy_przerwano_fn():
+            raise AnalizaPrzerwana("Analiza została przerwana przez użytkownika.")
+        b_starty = starty[b0 : b0 + paczka_rozmiar]
+        paczka = np.stack([cechy[:, s : s + win_f] for s in b_starty], axis=0)
+        fft_frag = rfft(paczka, n=n_fft, axis=2, workers=-1).astype(np.complex64)
+        krzyz = np.einsum("cf,bcf->bf", fft_bed, np.conj(fft_frag))
+        kor = irfft(krzyz, n=n_fft, axis=1, workers=-1)[:, :n_bed] / float(win_f)
+        najlepsze = np.argmax(kor, axis=1)
+        zakres = np.arange(len(b_starty))
+        wyniki[b0 : b0 + len(b_starty)] = kor[zakres, najlepsze]
+        indeksy[b0 : b0 + len(b_starty)] = najlepsze
+
+    return wyniki, indeksy
+
+
+def _wyznacz_starty_okien(n_fr, win_f, step_f):
+    starty = np.arange(0, max(1, n_fr - win_f + 1), step_f, dtype=np.int64)
+    if starty[-1] + win_f < n_fr:
+        starty = np.append(starty, max(0, n_fr - win_f))
+    return starty
+
+
+def _skanuj_kandydatow_beda(y_skan, wzorzec_beda, prog, czy_przerwano_fn=None):
+    """Szybki wsadowy skan całego nagrania (11025 Hz Log-CQT+Delta) w poszukiwaniu regionów z bedem."""
+    if len(y_skan) < int(MIN_DLUGOSC_SEK * SR_SKAN_BEDA):
+        return []
+    wzorzec_skan = wzorzec_beda.get("scan")
+    if not wzorzec_skan or wzorzec_skan["n_bed"] < MIN_RAMEK_BEDA:
+        return []
+
+    cechy = oblicz_cechy_audio(
+        y_skan, sr=SR_SKAN_BEDA, hop_length=HOP_SKAN_BEDA, n_bins=CQT_N_BINS_SKAN
+    )
+    n_fr = cechy.shape[1]
+    if n_fr < MIN_RAMEK_BEDA or cechy.shape[0] != wzorzec_skan["fft_bed"].shape[0]:
+        return []
+
+    win_f = min(
+        wzorzec_skan["n_bed"],
+        n_fr,
+        max(MIN_RAMEK_BEDA, int(round(OKNO_SKAN_BEDA_SEK * SR_SKAN_BEDA / HOP_SKAN_BEDA))),
+    )
+    step_f = max(1, int(round(KROK_SKAN_BEDA_SEK * SR_SKAN_BEDA / HOP_SKAN_BEDA)))
+    starty = _wyznacz_starty_okien(n_fr, win_f, step_f)
+    wyniki, _ = _korelacja_okien_wsadowa(
+        cechy, starty, win_f, wzorzec_skan, czy_przerwano_fn=czy_przerwano_fn
+    )
+
+    czasy = starty * (HOP_SKAN_BEDA / float(SR_SKAN_BEDA))
+    dlugosc_okna_sek = win_f * (HOP_SKAN_BEDA / float(SR_SKAN_BEDA))
+    prog_kand = max(0.24, float(prog) - 0.10)
+
+    kandydaci = []
+    for t_sek, sc in zip(czasy, wyniki):
+        if sc < prog_kand:
+            continue
+        t_koniec = float(t_sek + dlugosc_okna_sek)
+        if not kandydaci or float(t_sek) > kandydaci[-1][1] + OKNO_SKAN_BEDA_SEK:
+            kandydaci.append([float(t_sek), t_koniec])
+        else:
+            kandydaci[-1][1] = max(kandydaci[-1][1], t_koniec)
+    return kandydaci
+
+
+def _doprecyzuj_krawedzie_beda(
+    probki_int16, sr_zrodlo, rs, re, wzorzec_beda, prog, uzyj_side, czy_przerwano_fn=None
+):
+    """Doprecyzowuje dokładny początek/koniec beda (22050 Hz, wsadowo) i weryfikuje próg detekcji."""
+    dlugosc_pliku_sek = len(probki_int16) / float(sr_zrodlo) if sr_zrodlo > 0 else 0.0
+    pad_s = max(0.0, rs - 4.0)
+    pad_e = min(dlugosc_pliku_sek, re + 4.0)
+    y_pad = _wyciagnij_wycinek_sygnalu(
+        probki_int16, sr_zrodlo, pad_s, pad_e, sr_cel=SR, side=uzyj_side
+    )
+    if len(y_pad) < int(MIN_DLUGOSC_SEK * SR):
+        return None
+
+    cechy_pad = oblicz_cechy_audio(y_pad, sr=SR)
+    n_fr = cechy_pad.shape[1]
+    n_bed = wzorzec_beda["n_bed"]
+    if n_fr < MIN_RAMEK_BEDA or cechy_pad.shape[0] != wzorzec_beda["fft_bed"].shape[0]:
+        return None
+
+    win_f = min(
+        n_bed,
+        n_fr,
+        max(MIN_RAMEK_BEDA, int(round(OKNO_KRAWEDZI_BEDA_SEK * SR / HOP_LENGTH))),
+    )
+    step_f = max(1, int(round(KROK_KRAWEDZI_BEDA_SEK * SR / HOP_LENGTH)))
+    starty = _wyznacz_starty_okien(n_fr, win_f, step_f)
+    wyniki, indeksy = _korelacja_okien_wsadowa(
+        cechy_pad, starty, win_f, wzorzec_beda, czy_przerwano_fn=czy_przerwano_fn
+    )
+
+    najlepszy = float(np.max(wyniki)) if len(wyniki) else -1.0
+    if najlepszy < prog:
+        return None
+
+    prog_krawedzi = max(0.25, float(prog) * 0.72)
+    dl_okna_sek = win_f * HOP_LENGTH / float(SR)
+    skala_czasu = HOP_LENGTH / float(SR)
+    okna_ok = [
+        (pad_s + float(f0) * skala_czasu, float(idx_f) * skala_czasu, float(sc_f))
+        for f0, idx_f, sc_f in zip(starty, indeksy, wyniki)
+        if sc_f >= prog_krawedzi
+    ]
+    if not okna_ok:
+        return None
+
+    bed_s = okna_ok[0][0]
+    bed_e = min(dlugosc_pliku_sek, okna_ok[-1][0] + dl_okna_sek)
+    return bed_s, bed_e, najlepszy, okna_ok
+
+
+def _scal_nachodzace_regiony_beda(regiony):
+    """Scala nakładające się lub stykające regiony beda po doprecyzowaniu krawędzi (±4 s)."""
+    if not regiony:
+        return []
+    posortowane = sorted(regiony, key=lambda r: r[0])
+    scalone = [list(posortowane[0])]
+    for bed_s, bed_e, najlepszy, okna_ok in posortowane[1:]:
+        poprz = scalone[-1]
+        if bed_s <= poprz[1] + 0.5:
+            poprz[1] = max(poprz[1], bed_e)
+            poprz[2] = max(poprz[2], najlepszy)
+            poprz[3] = sorted(poprz[3] + okna_ok, key=lambda o: o[0])
+        else:
+            scalone.append([bed_s, bed_e, najlepszy, list(okna_ok)])
+    return [tuple(r) for r in scalone]
+
+
+def _wyznacz_oczekiwany_profil_beda(n_krokow, bed_s, krok_sek, pewne_okna, czasy_okien, profil_beda, bed_dl_sek):
+    """Wyrównuje profil Mid/Side czystego beda do osi czasu nagrania z tolerancją ±1 kroku."""
+    n_bed_p = len(profil_beda)
+    bed_p50 = float(np.median(profil_beda))
+    bed_dilated = np.maximum.reduce(
+        [profil_beda, np.roll(profil_beda, 1), np.roll(profil_beda, -1)]
+    )
+    oczekiwane = np.empty(n_krokow, dtype=np.float32)
+    for k in range(n_krokow):
+        t_abs = bed_s + k * krok_sek
+        najblizszy = int(np.argmin(np.abs(czasy_okien - t_abs)))
+        t_ref, poz_ref, _ = pewne_okna[najblizszy]
+        t_bed = (poz_ref + (t_abs - t_ref)) % bed_dl_sek
+        idx_p = int(round(t_bed / krok_sek)) % n_bed_p
+        oczekiwane[k] = max(float(bed_dilated[idx_p]), bed_p50 * 0.85)
+    return oczekiwane
+
+
+def _zbierz_i_scal_przedzialy_maski(aktywne, krok_sek, max_luka):
+    """Zamienia maskę boolowską aktywności głosu na posortowaną listę scalonych przedziałów."""
+    surowe = []
+    w_trakcie = False
+    pocz = 0
+    for i, akt in enumerate(aktywne):
+        if akt and not w_trakcie:
+            pocz = i
+            w_trakcie = True
+        elif not akt and w_trakcie:
+            surowe.append([pocz * krok_sek, i * krok_sek])
+            w_trakcie = False
+    if w_trakcie:
+        surowe.append([pocz * krok_sek, len(aktywne) * krok_sek])
+
+    scalone = []
+    for s_lok, e_lok in surowe:
+        if scalone and (s_lok - scalone[-1][1]) <= max_luka:
+            scalone[-1][1] = e_lok
+        else:
+            scalone.append([s_lok, e_lok])
+    return scalone
+
+
+def _wykryj_glos_w_regionie_beda(
+    probki_int16, sr_zrodlo, bed_s, bed_e, okna_beda, wzorzec_beda, uzyj_side, scalaj_przerwy
+):
+    """Weryfikuje obecność głosu i przycina czyste intra/outro beda (oraz odrzuca puste włączenia beda)."""
+    if (bed_e - bed_s) < MIN_DLUGOSC_SEK or not okna_beda:
+        return []
+
+    bed_dl_sek = wzorzec_beda["dlugosc_sek"]
+    profil_beda = wzorzec_beda.get("profil_ms_mowy")
+    czy_tryb_stereo_ms = (
+        uzyj_side
+        and probki_int16.shape[1] >= 2
+        and wzorzec_beda.get("bed_jest_stereo", False)
+        and profil_beda is not None
+        and len(profil_beda) >= 2
+        and bed_dl_sek > 0
+    )
+
+    if not czy_tryb_stereo_ms:
+        # Tryb mono: odrzuć wyłącznie niemal identyczny czysty bed bez żadnego głosu
+        wyniki_okien = [o[2] for o in okna_beda]
+        if len(wyniki_okien) >= 3 and float(np.median(wyniki_okien)) > 0.94 and min(wyniki_okien) > 0.90:
+            return []
+        t_ref, poz_ref, _ = okna_beda[0]
+        poz_start = (poz_ref + (bed_s - t_ref)) % bed_dl_sek if bed_dl_sek > 0 else 0.0
+        return [(bed_s, bed_e, poz_start)]
+
+    krok_sek = float(wzorzec_beda.get("krok_profilu_sek", KROK_PROFILU_GLOSU_SEK))
+    frag_mid, frag_side, _ = _wyciagnij_wycinek_mid_side(
+        probki_int16, sr_zrodlo, bed_s, bed_e, sr_cel=SR
+    )
+    rec_ratios = _oblicz_profil_ms_mowy(frag_mid, frag_side, sr=SR, krok_sek=krok_sek)
+    if len(rec_ratios) == 0:
+        return []
+
+    prog_pewnosci = max(0.35, max(o[2] for o in okna_beda) * 0.7)
+    pewne_okna = [o for o in okna_beda if o[2] >= prog_pewnosci] or okna_beda
+    czasy_okien = np.array([o[0] for o in pewne_okna], dtype=np.float64)
+
+    oczekiwane = _wyznacz_oczekiwany_profil_beda(
+        len(rec_ratios), bed_s, krok_sek, pewne_okna, czasy_okien, profil_beda, bed_dl_sek
+    )
+    nadmiar = rec_ratios / (oczekiwane + 1e-8)
+    wygladzony = (
+        np.convolve(nadmiar, np.array([0.25, 0.5, 0.25], dtype=np.float32), mode="same")
+        if len(nadmiar) >= 3
+        else nadmiar
+    )
+
+    max_luka = MAX_LUKA_GLOSU_NA_BEDZIE_SEK if scalaj_przerwy else 1.5
+    scalone = _zbierz_i_scal_przedzialy_maski(
+        wygladzony >= PROG_NADMIARU_GLOSU_MS, krok_sek, max_luka
+    )
+
+    wynik = []
+    for s_lok, e_lok in scalone:
+        s_abs = bed_s + s_lok
+        e_abs = min(bed_e, bed_s + e_lok)
+        if (e_abs - s_abs) < MIN_DLUGOSC_GLOSU_NA_BEDZIE_SEK:
+            continue
+        najblizszy = int(np.argmin(np.abs(czasy_okien - s_abs)))
+        t_ref, poz_ref, _ = pewne_okna[najblizszy]
+        poz_start = (poz_ref + (s_abs - t_ref)) % bed_dl_sek
+        wynik.append((s_abs, e_abs, poz_start))
+    return wynik
 
 
 def czy_gra_podklad(y_fragment, wzorzec_beda, sr=SR, prog=DOMYSLNY_PROG):
@@ -2188,8 +2515,19 @@ class SilnikAudio:
             status_fn(f"Analizowanie beda: {os.path.basename(sciezka_bedu)}...")
         if loguj_fn is not None:
             loguj_fn(f"Analizowanie beda: {os.path.basename(sciezka_bedu)} (Side={uzyj_side})...")
-        y_podklad = wyciagnij_sygnal(abs_sc, sr=SR, side=uzyj_side)
-        wzorzec = przygotuj_wzorzec_beda(y_podklad, sr=SR)
+        probki_bed, sr_bed = _wczytaj_audio_pcm(abs_sc)
+        y_bed_mid = _wyciagnij_sygnal_z_pcm(probki_bed, sr_bed, sr_cel=SR, side=False)
+        if probki_bed.shape[1] >= 2:
+            y_bed_side = _wyciagnij_sygnal_z_pcm(probki_bed, sr_bed, sr_cel=SR, side=True)
+            # _wyciagnij_wycinek_mid_side skaluje Side przez 0.5*(L-R), więc zachowujemy identyczną skalę
+            y_bed_side_ms = y_bed_side * np.float32(0.5)
+        else:
+            y_bed_side = None
+            y_bed_side_ms = None
+        y_podklad = y_bed_side if (uzyj_side and y_bed_side is not None) else y_bed_mid
+        wzorzec = przygotuj_wzorzec_beda(
+            y_podklad, sr=SR, y_podklad_mid=y_bed_mid, y_podklad_side=y_bed_side_ms
+        )
         self._cache_bedow[klucz] = wzorzec
         return wzorzec
 
@@ -2316,15 +2654,22 @@ class SilnikAudio:
         )
 
     @staticmethod
-    def _przygotuj_plik_roboczy(zrodlo_info, czy_przerwano_fn=None):
-        """Dekoduje plik raz do PCM int16 i liczy cechy MFCC 16 kHz (gotowe do prefetchingu w tle)."""
+    def _przygotuj_plik_roboczy(
+        zrodlo_info, tryb_bez_beda=True, uzyj_side=True, czy_przerwano_fn=None
+    ):
+        """Dekoduje plik raz do PCM int16 i liczy cechy wejściowe dla wybranego trybu analizy."""
         if czy_przerwano_fn is not None and czy_przerwano_fn():
             raise AnalizaPrzerwana("Analiza została przerwana przez użytkownika.")
         probki_int16, sr_zrodlo = _wczytaj_audio_pcm(zrodlo_info["sciezka"])
-        mspec, loge, difflen = _oblicz_cechy_segmentera_z_pcm(
-            probki_int16, sr_zrodlo, czy_przerwano_fn=czy_przerwano_fn
+        if tryb_bez_beda:
+            mspec, loge, difflen = _oblicz_cechy_segmentera_z_pcm(
+                probki_int16, sr_zrodlo, czy_przerwano_fn=czy_przerwano_fn
+            )
+            return ("bez_beda", probki_int16, sr_zrodlo, mspec, loge, difflen)
+        y_skan = _wyciagnij_sygnal_z_pcm(
+            probki_int16, sr_zrodlo, sr_cel=SR_SKAN_BEDA, side=uzyj_side, czy_przerwano_fn=czy_przerwano_fn
         )
-        return probki_int16, sr_zrodlo, mspec, loge, difflen
+        return ("z_bedem", probki_int16, sr_zrodlo, y_skan)
 
     def _analizuj_plik_bez_beda(
         self, segmentation, probki_int16, sr_zrodlo, prog, uzyj_side, loguj_fn, czy_przerwano_fn=None
@@ -2347,55 +2692,6 @@ class SilnikAudio:
             loguj_fn(f"    {start:.1f}s - {stop:.1f}s | mowa: {wynik:.2f} | zapis: {pasuje}")
             if pasuje:
                 dopasowane.append((start, stop, 0.0))
-
-        return dopasowane
-
-    def _analizuj_plik_z_bedem(
-        self,
-        segmentation,
-        probki_int16,
-        sr_zrodlo,
-        wzorzec_beda,
-        prog,
-        uzyj_side,
-        loguj_fn,
-        czy_przerwano_fn=None,
-    ):
-        dlugosc_pliku_sek = len(probki_int16) / float(sr_zrodlo) if sr_zrodlo > 0 else 0.0
-        dlugosc_beda_sek = wzorzec_beda["dlugosc_sek"]
-        dopasowane = []
-
-        for label, start, stop in segmentation:
-            self._sprawdz_przerwanie(czy_przerwano_fn)
-            if label != "speech":
-                continue
-
-            dlugosc_frag = stop - start
-            if dlugosc_frag < MIN_DLUGOSC_SEK:
-                continue
-
-            if dlugosc_frag < MIN_OKNO_ANALIZY_SEK:
-                srodek = 0.5 * (start + stop)
-                analiza_start = max(0.0, srodek - 0.5 * MIN_OKNO_ANALIZY_SEK)
-                analiza_stop = min(dlugosc_pliku_sek, analiza_start + MIN_OKNO_ANALIZY_SEK)
-                analiza_start = max(0.0, analiza_stop - MIN_OKNO_ANALIZY_SEK)
-            else:
-                analiza_start = start
-                analiza_stop = stop
-
-            y_frag = _wyciagnij_wycinek_sygnalu(
-                probki_int16, sr_zrodlo, analiza_start, analiza_stop, sr_cel=SR, side=uzyj_side
-            )
-
-            pasuje, wynik, poz_beda = czy_gra_podklad(y_frag, wzorzec_beda, sr=SR, prog=prog)
-            if dlugosc_beda_sek > 0 and analiza_start != start:
-                poz_beda = (poz_beda + (start - analiza_start)) % dlugosc_beda_sek
-
-            loguj_fn(
-                f"    {start:.1f}s - {stop:.1f}s | podobieństwo: {wynik:.2f} | zapis: {pasuje}"
-            )
-            if pasuje:
-                dopasowane.append((start, stop, poz_beda))
 
         return dopasowane
 
@@ -2499,6 +2795,64 @@ class SilnikAudio:
             for p in posortowane
         ]
 
+    def _analizuj_plik_z_bedem_bezposrednio(
+        self,
+        y_skan,
+        probki_int16,
+        sr_zrodlo,
+        wzorzec_beda,
+        prog,
+        uzyj_side,
+        scalaj_przerwy,
+        loguj_fn,
+        czy_przerwano_fn=None,
+    ):
+        """Tryb z bedem (Bed-First): najpierw wykrywa regiony z bedem, potem przycina czysty bed bez głosu."""
+        kandydaci = _skanuj_kandydatow_beda(
+            y_skan, wzorzec_beda, prog=prog, czy_przerwano_fn=czy_przerwano_fn
+        )
+        doprecyzowane = []
+        for rs, re in kandydaci:
+            self._sprawdz_przerwanie(czy_przerwano_fn)
+            wynik_kraw = _doprecyzuj_krawedzie_beda(
+                probki_int16,
+                sr_zrodlo,
+                rs,
+                re,
+                wzorzec_beda,
+                prog=prog,
+                uzyj_side=uzyj_side,
+                czy_przerwano_fn=czy_przerwano_fn,
+            )
+            if wynik_kraw is not None:
+                doprecyzowane.append(wynik_kraw)
+
+        dopasowane = []
+        for bed_s, bed_e, najlepszy, okna_ok in _scal_nachodzace_regiony_beda(doprecyzowane):
+            self._sprawdz_przerwanie(czy_przerwano_fn)
+            fragmenty_glosu = _wykryj_glos_w_regionie_beda(
+                probki_int16,
+                sr_zrodlo,
+                bed_s,
+                bed_e,
+                okna_ok,
+                wzorzec_beda,
+                uzyj_side=uzyj_side,
+                scalaj_przerwy=scalaj_przerwy,
+            )
+            if not fragmenty_glosu:
+                loguj_fn(
+                    f"    {bed_s:.1f}s - {bed_e:.1f}s | podobieństwo: {najlepszy:.2f} | "
+                    f"pominięto (sam bed bez głosu prowadzącego)"
+                )
+                continue
+            for s_abs, e_abs, poz_start in fragmenty_glosu:
+                loguj_fn(
+                    f"    {s_abs:.1f}s - {e_abs:.1f}s | podobieństwo: {najlepszy:.2f} | zapis: True"
+                )
+                dopasowane.append((s_abs, e_abs, poz_start))
+        return dopasowane
+
     def _przetworz_nagranie_zrodlowe(
         self,
         idx,
@@ -2517,7 +2871,6 @@ class SilnikAudio:
         po_pliku,
         czy_przerwano_fn,
     ):
-        probki_int16, sr_zrodlo, mspec, loge, difflen = dane_nagrania
         tryb_bez_beda = wzorzec_beda is None
         dlugosc_beda_sek = 0.0 if tryb_bez_beda else wzorzec_beda["dlugosc_sek"]
 
@@ -2528,25 +2881,28 @@ class SilnikAudio:
             )
         loguj(f"  Plik: {zrodlo_info['nazwa']}")
 
-        segmentation = self._segmentuj_z_cech(
-            mspec, loge, difflen, czy_przerwano_fn=czy_przerwano_fn
-        )
-        self._sprawdz_przerwanie(czy_przerwano_fn)
-
-        if not any(lab == "speech" for lab, _, _ in segmentation):
-            dopasowane = []
-        elif tryb_bez_beda:
-            dopasowane = self._analizuj_plik_bez_beda(
-                segmentation, probki_int16, sr_zrodlo, prog, uzyj_side, loguj, czy_przerwano_fn
+        if tryb_bez_beda:
+            _tag, probki_int16, sr_zrodlo, mspec, loge, difflen = dane_nagrania
+            segmentation = self._segmentuj_z_cech(
+                mspec, loge, difflen, czy_przerwano_fn=czy_przerwano_fn
             )
+            self._sprawdz_przerwanie(czy_przerwano_fn)
+            if not any(lab == "speech" for lab, _, _ in segmentation):
+                dopasowane = []
+            else:
+                dopasowane = self._analizuj_plik_bez_beda(
+                    segmentation, probki_int16, sr_zrodlo, prog, uzyj_side, loguj, czy_przerwano_fn
+                )
         else:
-            dopasowane = self._analizuj_plik_z_bedem(
-                segmentation,
+            _tag, probki_int16, sr_zrodlo, y_skan = dane_nagrania
+            dopasowane = self._analizuj_plik_z_bedem_bezposrednio(
+                y_skan,
                 probki_int16,
                 sr_zrodlo,
                 wzorzec_beda,
                 prog,
                 uzyj_side,
+                scalaj_przerwy,
                 loguj,
                 czy_przerwano_fn,
             )
@@ -2610,15 +2966,21 @@ class SilnikAudio:
             czy_przerwano_fn,
         )
 
+        tryb_bez_beda = wzorzec_beda is None
         if len(nagrania) == 1:
             zrodlo_info = nagrania[0]
             if status_fn is not None:
                 status_fn(f"Wczytywanie (1/1): {os.path.basename(zrodlo_info['nazwa'])}")
-            dane = self._przygotuj_plik_roboczy(zrodlo_info, czy_przerwano_fn=czy_przerwano_fn)
+            dane = self._przygotuj_plik_roboczy(
+                zrodlo_info,
+                tryb_bez_beda=tryb_bez_beda,
+                uzyj_side=uzyj_side,
+                czy_przerwano_fn=czy_przerwano_fn,
+            )
             self._przetworz_nagranie_zrodlowe(1, 1, zrodlo_info, dane, *wspolne_args)
             del dane
         else:
-            # Prefetch kolejnego nagrania źródłowego w tle (dekodowanie + MFCC równolegle z siecią AI)
+            # Prefetch kolejnego nagrania źródłowego w tle (dekodowanie i resampling równolegle z analizą)
             pula = ThreadPoolExecutor(max_workers=1)
             przyszlosc = None
             try:
@@ -2627,7 +2989,11 @@ class SilnikAudio:
                         f"Wczytywanie (1/{len(nagrania)}): {os.path.basename(nagrania[0]['nazwa'])}"
                     )
                 przyszlosc = pula.submit(
-                    self._przygotuj_plik_roboczy, nagrania[0], czy_przerwano_fn
+                    self._przygotuj_plik_roboczy,
+                    nagrania[0],
+                    tryb_bez_beda,
+                    uzyj_side,
+                    czy_przerwano_fn,
                 )
                 for idx, zrodlo_info in enumerate(nagrania, start=1):
                     self._sprawdz_przerwanie(czy_przerwano_fn)
@@ -2635,7 +3001,11 @@ class SilnikAudio:
                     przyszlosc = None
                     if idx < len(nagrania):
                         przyszlosc = pula.submit(
-                            self._przygotuj_plik_roboczy, nagrania[idx], czy_przerwano_fn
+                            self._przygotuj_plik_roboczy,
+                            nagrania[idx],
+                            tryb_bez_beda,
+                            uzyj_side,
+                            czy_przerwano_fn,
                         )
                     self._przetworz_nagranie_zrodlowe(
                         idx, len(nagrania), zrodlo_info, dane, *wspolne_args
@@ -2700,10 +3070,9 @@ class SilnikAudio:
                 "Brak plików audio lub archiwów ZIP do przetworzenia w wybranym folderze."
             )
 
-        self.zapewnij_segmenter(loguj_fn=loguj, status_fn=status)
-        self._sprawdz_przerwanie(czy_przerwano_fn)
-
         if sciezka_bedu is None:
+            self.zapewnij_segmenter(loguj_fn=loguj, status_fn=status)
+            self._sprawdz_przerwanie(czy_przerwano_fn)
             status("Przygotowywanie analizy mowy (bez beda)...")
             loguj(f"Tryb bez beda: wykrywanie mowy mówionej (Side={uzyj_side})...")
             wzorzec_beda = None
@@ -2870,8 +3239,9 @@ class SilnikAudio:
         self._sprawdz_przerwanie(czy_przerwano_fn)
         folder_wy = rozwiaz_sciezke_folderu(folder_wy, DOMYSLNY_FOLDER_WYJSCIOWY)
         os.makedirs(folder_wy, exist_ok=True)
-        self.zapewnij_segmenter(loguj_fn=loguj, status_fn=status)
-        self._sprawdz_przerwanie(czy_przerwano_fn)
+        if any(poz.get("sciezka_bedu") is None for poz in pozycje):
+            self.zapewnij_segmenter(loguj_fn=loguj, status_fn=status)
+            self._sprawdz_przerwanie(czy_przerwano_fn)
 
         liczby_plikow = [policz_pliki_audio_w_zrodle(poz["pliki"]) for poz in pozycje]
         postep(0, max(sum(liczby_plikow), 1))
