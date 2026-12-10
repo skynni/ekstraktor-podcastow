@@ -35,6 +35,8 @@ def _zainstaluj_atrapy_ciezkich_modulow():
         scipy_mod = types.ModuleType("scipy")
         fft_mod = types.ModuleType("scipy.fft")
         fft_mod.next_fast_len = lambda n: int(n)
+        fft_mod.rfft = lambda a, n=None, axis=-1, **_kw: np.fft.rfft(a, n=n, axis=axis)
+        fft_mod.irfft = lambda a, n=None, axis=-1, **_kw: np.fft.irfft(a, n=n, axis=axis)
         signal_mod = types.ModuleType("scipy.signal")
 
         def _fake_resample_poly(x, up, down):
@@ -85,4 +87,13 @@ def czy_dostepne_pyside6():
     return (
         importlib.util.find_spec("PySide6") is not None
         and importlib.util.find_spec("qfluentwidgets") is not None
+    )
+
+
+def czy_dostepne_dsp():
+    if os.environ.get("EKSTRAKTOR_CI_LIGHT") == "1":
+        return False
+    return all(
+        importlib.util.find_spec(mod) is not None
+        for mod in ("librosa", "scipy", "soundfile")
     )

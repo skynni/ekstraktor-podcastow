@@ -10,9 +10,10 @@ from unittest import mock
 
 import numpy as np
 
-from tests._wsparcie import wczytaj_audio_engine
+from tests._wsparcie import czy_dostepne_dsp, wczytaj_audio_engine
 
 ae = wczytaj_audio_engine()
+HAS_DSP = czy_dostepne_dsp()
 
 
 class _FakeHTTPResponse:
@@ -306,6 +307,20 @@ class TestAudioEngine(unittest.TestCase):
                     )
                 )
 
+    def test_scalanie_nachodzacych_regionow_beda(self):
+        scalone = ae._scal_nachodzace_regiony_beda(
+            [
+                (100.0, 123.5, 0.80, [(100.0, 10.0, 0.80)]),
+                (121.5, 145.0, 0.85, [(121.5, 31.5, 0.85)]),
+                (200.0, 220.0, 0.70, [(200.0, 5.0, 0.70)]),
+            ]
+        )
+        self.assertEqual(len(scalone), 2)
+        self.assertEqual((scalone[0][0], scalone[0][1]), (100.0, 145.0))
+        self.assertAlmostEqual(scalone[0][2], 0.85)
+        self.assertEqual((scalone[1][0], scalone[1][1]), (200.0, 220.0))
+
+    @unittest.skipUnless(HAS_DSP, "Test detekcji DSP wymaga zainstalowanych librosa, scipy i soundfile")
     def test_tryb_z_bedem_wykrywa_wejscia_na_glosnym_bedzie_i_przycina_czyste_intro(self):
         import soundfile as sf
 
@@ -383,19 +398,6 @@ class TestAudioEngine(unittest.TestCase):
             cisza = np.zeros(ae.SR * 2, dtype=np.float32)
             profil_ciszy = ae._oblicz_profil_ms_mowy(cisza, cisza, sr=ae.SR)
             self.assertTrue(np.all(profil_ciszy == 0.0))
-
-            # 5. Nachodzące regiony po doprecyzowaniu krawędzi (±4s) scalają się bez duplikacji
-            scalone = ae._scal_nachodzace_regiony_beda(
-                [
-                    (100.0, 123.5, 0.80, [(100.0, 10.0, 0.80)]),
-                    (121.5, 145.0, 0.85, [(121.5, 31.5, 0.85)]),
-                    (200.0, 220.0, 0.70, [(200.0, 5.0, 0.70)]),
-                ]
-            )
-            self.assertEqual(len(scalone), 2)
-            self.assertEqual((scalone[0][0], scalone[0][1]), (100.0, 145.0))
-            self.assertAlmostEqual(scalone[0][2], 0.85)
-            self.assertEqual((scalone[1][0], scalone[1][1]), (200.0, 220.0))
 
 
 if __name__ == "__main__":
