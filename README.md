@@ -1,25 +1,33 @@
 # Ekstraktor podcastów
 
-Program okienkowy dla Windows (PySide6 + Fluent Design), który wycina wypowiedzi prowadzącego z nagrań radiowych i archiwów ZIP. Rozpoznaje mowę na tle wskazanego podkładu (beda) albo bez podkładu, skleja wybrane fragmenty w plik MP3, a po analizie potrafi wygenerować projekt REAPER (`.rpp`) do ręcznych poprawek.
+Program okienkowy dla Windows (PySide6 + Fluent Design), który wycina wejścia prowadzących z nagrań radiowych i archiwów ZIP. Rozpoznaje wypowiedzi na tle wskazanego beda albo w trybie bez beda, skleja wybrane wejścia w gotowy podcast MP3, a po analizie potrafi wygenerować projekt REAPER (`.rpp`) do ręcznych poprawek.
 
 ## Funkcje
 
 - Interfejs z motywem systemowym, jasnym i ciemnym oraz przeciąganiem plików audio, archiwów ZIP i folderów prosto na okno.
-- Tryb pojedynczego pasma (cały folder albo wybrane pliki/ZIP łączone w jeden wynik) oraz tryb kolejki, w którym każda pozycja ma własne pliki, bed, sufiks i datę audycji, a dodane wiersze można edytować, przesuwać i usuwać.
-- Obsługa zapisanych bedów (domyślnych oraz dodanych w Ustawieniach, z możliwością odsłuchu), jednorazowego pliku podkładu oraz trybu bez beda, który wykrywa samą mowę i odrzuca muzykę.
-- Data w nazwie pliku wynikowego pobierana ręcznie z pola "Data audycji" (osobno dla każdej pozycji w kolejce), a gdy nie zostanie ustawiona, odczytywana z nazwy pliku lub zawartości archiwum ZIP i dopiero w ostateczności z daty modyfikacji pliku.
-- Podgląd nazwy wynikowej na żywo oraz automatyczne dopisywanie `_2`, `_3` itd., gdy plik o tej samej nazwie już istnieje w folderze wyjściowym.
-- Generowanie projektu REAPER (`.rpp`) na żądanie przyciskiem "Popraw w Reaper", z markerami wejść i odwołaniami do oryginalnych plików źródłowych.
-- Postęp analizy w dymku w rogu okna z procentem ukończenia i możliwością przerwania w trakcie pracy. Po zakończeniu program miga na pasku zadań, a w oknie podsumowania dwuklik na pliku uruchamia jego odsłuch; na dolnym pasku jest też przycisk szybkiego otwarcia folderu wyników.
+- Tryb pojedynczego pasma (wybrane pliki/ZIP albo cały folder łączone w jeden podcast) oraz tryb kolejki, w którym każda pozycja ma własne nagrania źródłowe, bed, sufiks i datę audycji, a dodane wiersze można edytować, przesuwać i usuwać.
+- Zarządzanie bedami w Ustawieniach: bedy domyślne i własne (dodawane także przez przeciągnięcie pliku audio na kartę i automatycznie kopiowane do folderu `Bedy/`), odsłuch, edycja nazwy, sufiksu oraz pliku audio (z pytaniem o usunięcie lub zachowanie starego pliku w `Bedy/`), a także jednorazowy plik beda i tryb bez beda.
+- Data w nazwie podcastu pobierana ręcznie z pola "Data audycji" (z polskim kalendarzem, osobno dla każdej pozycji w kolejce), a gdy nie zostanie ustawiona, odczytywana z nazwy pliku lub zawartości archiwum ZIP i dopiero w ostateczności z daty modyfikacji pliku.
+- Podgląd nazwy wynikowej na żywo (domyślnie w folderze `./Podcasty`) oraz automatyczne dopisywanie `_2`, `_3` itd., gdy plik o tej samej nazwie już istnieje.
+- Generowanie projektu REAPER (`.rpp`) na żądanie przyciskiem "Popraw w Reaper", z markerami wejść i odwołaniami do oryginalnych nagrań źródłowych.
+- Postęp analizy w dymku w rogu okna z procentem ukończenia i możliwością przerwania. Po zakończeniu program miga na pasku zadań, a okno podsumowania ma przycisk "Odtwórz" przy każdym zapisanym podcaście (dwuklik na wierszu też działa) oraz przycisk "Otwórz w eksploratorze plików". Gdy analiza nie zapisze żadnego podcastu, zamiast okna sukcesu pojawia się komunikat o braku rozpoznanej mowy z podpowiedzią co sprawdzić.
 - Edytowalne skróty klawiszowe w Ustawieniach z blokadą duplikatów, skrótów systemowych i kombinacji kolidujących z polskimi znakami (`AltGr`).
-- Sprawdzanie aktualizacji z GitHuba oraz pobieranie i automatyczna podmiana wersji portable bezpośrednio w aplikacji (z weryfikacją sumy kontrolnej `SHA256SUMS.txt`, zachowaniem danych użytkownika i ręcznym fallbackiem w folderze `_update_staging`).
+- Sprawdzanie aktualizacji z GitHuba oraz pobieranie i automatyczna podmiana wersji portable bezpośrednio w aplikacji (z weryfikacją `SHA256SUMS.txt`, sprawdzaniem wolnego miejsca, zachowaniem Danych użytkownika i ręcznym fallbackiem w `_update_staging`).
 
 ## Jak działa detekcja
 
-1. `inaSpeechSegmenter` dzieli nagranie i wskazuje fragmenty zawierające mowę.
-2. Dla wykrytej mowy program liczy widmo Log-CQT z deltami czasowymi i porównuje je ze wzorcem beda przez kołową korelację FFT, co działa także przy zapętlonym podkładzie i długich wejściach.
-3. Przed analizą domyślnie odejmowane są kanały stereo (`L - R`, kanał Side), więc głos prowadzącego ze środka panoramy cichnie, a zostaje głównie stereofoniczny podkład.
-4. Krótkie pauzy w mowie (do 4 s) przy zachowanej synchronizacji beda są łączone w jedno wejście. Do krawędzi program dodaje `150 ms` marginesu i `25 ms` fade, żeby nie było słychać trzasków ani uciętych końcówek słów.
+### Tryb z bedem (domyślny)
+
+1. Program skanuje całe nagranie pod kątem wybranego beda, używając widma Log-CQT z deltami czasowymi i kołowej korelacji FFT (obsługuje zapętlone bedy i długie wejścia). Domyślnie analizuje kanał Side (`L - R`), dzięki czemu głos prowadzącego ze środka panoramy cichnie, a zostaje stereofoniczny bed.
+2. Krawędzie każdego wykrytego regionu beda są doprecyzowywane w pełnej rozdzielczości (`22050 Hz`) i sprawdzane względem Progu detekcji.
+3. Wewnątrz potwierdzonych fragmentów z bedem silnik porównuje lokalny stosunek `Mid/Side` w paśmie mowy (300-3400 Hz) z wyrównanym w czasie profilem samego beda. Odcina to czysto instrumentalne intra i outra oraz odrzuca przypadkowe włączenia samego beda bez głosu prowadzącego.
+4. Krótkie pauzy w wypowiedzi (do 8 s przy włączonym scalaniu) zostają połączone w jedno wejście. Tryb z bedem nie ładuje modelu `inaSpeechSegmenter`, więc startuje szybciej i zużywa mniej RAM.
+
+### Tryb bez beda
+
+`inaSpeechSegmenter` wyznacza segmenty mowy, a silnik ocenia ich pasmo mowy, dynamikę i udział środka panoramy, żeby odrzucić piosenki i muzykę bez wskazywania pliku wzorcowego.
+
+W obu trybach program dodaje na krawędziach wejść `150 ms` marginesu i `25 ms` fade, żeby uniknąć trzasków i uciętych końcówek słów.
 
 ## Pobranie wersji portable (Windows x64)
 
@@ -44,7 +52,7 @@ pip install -r requirements.txt
 python Ekstraktor_podcastow.py
 ```
 
-Jeśli model nie jest jeszcze pobrany lokalnie, `inaSpeechSegmenter` pobierze wagi sieci przy pierwszym uruchomieniu analizy.
+Jeśli model nie jest jeszcze pobrany lokalnie, `inaSpeechSegmenter` pobierze wagi sieci przy pierwszym uruchomieniu analizy w trybie bez beda.
 
 ## Budowanie paczki portable
 
@@ -55,7 +63,7 @@ pip install pyinstaller
 python build_portable.py
 ```
 
-Workflow GitHub Actions (`.github/workflows/release.yml`) buduje paczkę automatycznie i tworzy szkic wydania po wypchnięciu taga `v*` (np. `v2.0.0`).
+Workflow GitHub Actions (`.github/workflows/release.yml`) buduje paczkę automatycznie i tworzy szkic wydania po wypchnięciu taga `v*` (np. `v2.4.0`).
 
 ## Domyślne skróty klawiszowe
 
@@ -79,6 +87,9 @@ Skróty można zmienić lub wyłączyć w Ustawieniach w sekcji "Skróty klawisz
 | `aktualizator.py` | Lekki moduł podmiany wersji portable (`_update_staging`) bez zewnętrznych zależności i bez skryptów `.bat` |
 | `ui_widgets.py` | Komponenty PySide6/Fluent (Drag & Drop, wybór daty, skróty klawiszowe, dialogi, wątki robocze) |
 | `build_portable.py` | Skrypt budowania paczki portable w PyInstaller |
+| `Bedy/` | Domyślne bedy (`BED Livingroom.mp3`, `BED Poranek.mp3`) oraz automatycznie kopiowane własne bedy redaktora |
+| `tests/` | Testy jednostkowe silnika audio, aktualizatora i interfejsu GUI |
+| `scripts/sprawdz_repo.py` | Szybka kontrola składni, typografii i reguł repozytorium |
 | `GLOSSARY.md` | Słownik pojęć domenowych projektu |
 | `docs/adr/` | Decyzje architektoniczne (ADR) projektu |
 | `requirements.txt` | Zależności Pythona |
@@ -89,5 +100,5 @@ Skróty można zmienić lub wyłączyć w Ustawieniach w sekcji "Skróty klawisz
 
 - `ustawienia_ui.json`: zapisany motyw, folder wyjściowy, ostatni folder wejściowy, ostatni bed, parametry detekcji i własne skróty klawiszowe.
 - `bedy_uzytkownika.json`: lista zapisanych własnych bedów.
-- `Bedy/`: domyślne podkłady (`BED Livingroom.mp3`, `BED Poranek.mp3`) oraz automatycznie kopiowane własne bedy redaktora.
+- `Bedy/`: domyślne bedy (`BED Livingroom.mp3`, `BED Poranek.mp3`) oraz automatycznie kopiowane własne bedy redaktora.
 - `nagrania/` i `Podcasty/`: domyślne foldery robocze.
